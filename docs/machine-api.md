@@ -711,6 +711,485 @@ action **already ran** and may have changed account state, so it is an
   authorization header ever appears in the result document, the capability
   document, or any claude-acc log.
 
+## PROPOSED — `claude-acc account-lifecycle --json` (BLOCKED, not implemented)
+
+> **Nothing in this section exists yet, and removal is BLOCKED — not merely
+> unimplemented.** It is a documentation-only design, written from read-only
+> source inspection and isolated measurement. No command named
+> `account-lifecycle` ships in any release, `--probe` will not answer it, and a
+> consumer must not build against it. The intro's "six commands" count is
+> unchanged, deliberately.
+>
+> **Why blocked:** the prerequisite this contract depends on — establishing that
+> a specific managed account has no live Claude Code session — **cannot be
+> established with the capabilities available to this tool**. See *Session
+> safety* below for the measurement. An earlier revision of this section treated
+> an empty upstream session registry as sufficient admission evidence while
+> simultaneously admitting a live session may leave no record, and argued that
+> recoverability made the residual acceptable. **Both were wrong**, and both are
+> corrected here: absence of evidence is not evidence of absence, and
+> recoverability does not make interrupting a running session acceptable. A
+> restored directory does not restore an interrupted session.
+>
+> The rest of the design — the separate contract, the recovery store, the
+> conditional commit, the refusal set — is retained because it is sound and
+> reviewable. It is simply **not reachable** until the safety prerequisite is.
+
+### Why a separate contract rather than `account-action` v2
+
+Measured, not assumed: the released ClaudeManagerPS consumer gates the
+`account-action` probe to `contract_version` **exactly** `[1, 1]` and refuses
+anything higher (`AccountActionJsonParser`'s `MinSupportedContractVersion` /
+`MaxSupportedContractVersion`, both `1`, with `contractVersion > Max` rejected).
+So bumping `account-action` to `contract_version: 2` would make the **shipped
+consumer lose `create` and `reauth` outright** — its whole account-management
+surface would go dark on upgrade. That is a release-breaking change disguised as
+an additive one.
+
+Equally measured: that consumer checks `actions` and `outcomes` as **supersets**
+(`Actions.Contains(token)`, `RequiredOutcomes.All(o => Outcomes.Contains(o))`),
+so *adding* members to those arrays would not break it. Additive growth inside
+v1 is therefore technically safe but semantically wrong — it would leave one
+contract version describing two different capability sets, and leave a lifecycle
+outcome sharing a document shape whose `authenticated` boolean other clients
+already branch on.
+
+The proposal is therefore a **separate contract name with its own version axis**:
+
+| | |
+|---|---|
+| Contract | `account-lifecycle` |
+| `contract_version` | `1` (independent of `account-action`'s, which stays `1` and unchanged) |
+| Envelope `schema_version` | `1`, the shared envelope (`src/machine.rs`) |
+| Reused conventions | `--probe` discovery, `--result-file` channel, `--dry-run` → `--expect-state` conditional commit, lifecycle→routing lock ordering, exit codes |
+
+`authenticated` **never appears** in any `account-lifecycle` document, and no
+`account-action` consumer ever receives one. No existing client can read a
+lifecycle outcome as authenticated success.
+
+### Capability discovery — `--probe`
+
+Side-effect-free, on stdout, no authentication, no write:
+
+```json
+{
+  "schema_version": 1,
+  "ok": true,
+  "contract": "account-lifecycle",
+  "contract_version": 1,
+  "provider_version": "0.25.0",
+  "actions": [],
+  "remove_supported": false,
+  "remove_unavailable_reason": "session_safety_not_establishable",
+  "signout_supported": false,
+  "signout_unavailable_reason": "upstream_logout_not_profile_scoped",
+  "removal_mode": "recoverable_only",
+  "permanent_deletion_supported": false,
+  "recovery_store": "provider_owned",
+  "result_channel": "result_file",
+  "requires_preview_token": true,
+  "session_safety_source": "upstream_session_registry",
+  "session_safety_guarantee": "not_establishable",
+  "outcomes": ["removed", "remove_refused", "remove_uncertain"],
+  "reconcile_expectation": "account_absent",
+  "secret_safe": true
+}
+```
+
+`actions` is **empty** and `remove_supported` is **false**: a probe is the
+honest place to disclose a capability that does not exist, and a consumer must
+branch on it rather than assume `remove` because this section describes it. The
+`outcomes` vocabulary is published anyway so a future consumer can be written
+against a stable shape, not so that anything may be dispatched today.
+
+**Implementation prerequisite, concrete:** a new `AccountLifecycle` command must
+be added to `main()`'s `skip_init` list beside `Link { json: true }` and
+`AccountAction { .. }`. Otherwise `config.init()` runs before the handler and the
+probe writes routing state as a side effect — exactly what `account-action` was
+careful to avoid (F4).
+
+### Preview — `--action remove --account <name> --result-file <path> --dry-run`
+
+Mutates nothing and reports everything the commit will re-check:
+
+```json
+{
+  "schema_version": 1, "ok": true,
+  "contract": "account-lifecycle", "contract_version": 1,
+  "action": "remove", "account": "personal3",
+  "would_remove": true,
+  "is_configured_default": false,
+  "directory_links": [],
+  "identity": { "uuid": "529d66f3-…", "email": "me@example.com" },
+  "identity_source": "local_cache",
+  "identity_pin_present": true,
+  "session_safety": { "verdict": "no_live_sessions", "live_records": 0, "records_examined": 0, "registry_readable": true },
+  "recovery_preview": { "store": "provider_owned", "path": "C:\\Users\\me\\.claude-switch\\recovered\\personal3-20261129T150000Z", "same_volume": true },
+  "expect_state": "sha256:…"
+}
+```
+
+`identity_source: "local_cache"` is **unverified** by construction — a preview
+performs no network audit. `identity_pin_present` is reported because the pin
+lives *inside* the account directory (`src/commands/lock.rs` `paths()` →
+`acc.join(identity::LOCK_FILE)`), so it travels with the move and a recovery
+restores it intact.
+
+### Commit — `--expect-state <token>`
+
+The commit requires the token the preview issued. Any disagreement is
+`STATE_CHANGED` and nothing is touched. The token covers exactly what was
+previewed: default status, the link set, the session-safety verdict, the recovery
+destination, and — critically — the **identity of the account directory itself**,
+not its name and not a cached email. A name is reusable: an account deleted and
+recreated between preview and commit is a *different* directory that a
+name-keyed token would happily authorize removing. Binding must therefore be to
+something the filesystem can distinguish (creation metadata plus a provider-owned
+marker written at preview time), and validation must be **deterministic** — the
+same inputs always yield the same verdict, with no tolerance window and no
+"close enough" comparison.
+
+Re-validation happens again under the locks in the established order, per-account
+**lifecycle → routing**: the token prevents acting on a stale *view*, and never
+substitutes for re-checking.
+
+> **Unresolved, and recorded here rather than resolved.** The preview above is
+> specified as **non-mutating**, yet the directory-identity binding just
+> described requires a provider-owned marker **written during the preview**.
+> Those two cannot both hold: a read-only preview cannot also write an identity
+> marker without an **explicitly specified exception**. The same question covers
+> the preview's lifecycle-lock file and its result file — both are writes
+> performed by an operation documented as read-only.
+>
+> Three ways out, none chosen here. Derive the binding purely from **existing**
+> filesystem metadata and write nothing — which is the model
+> `link --json --dry-run` already follows, where `expected_state` is a
+> fingerprint of existing inputs and the preview writes nothing at all. Or
+> declare a **narrow, explicitly enumerated** exception to the read-only
+> contract, stating exactly what a preview may create, where, and how it is
+> cleaned up on every exit path. Or bind only at **commit** time and accept the
+> weaker guarantee that follows.
+>
+> Deciding this is future work. It is not required while removal is blocked, and
+> no design round is being run for it now.
+
+Lock order is the established one, per-account **lifecycle → routing**, matching
+`add`/`login`/`remove`/`account-action`, so no new cycle is introduced. The
+routing lock is held only for the bounded transaction, never across a prompt.
+
+### Recovery — provider-owned, and never the OS trash
+
+This is the second measured finding that shapes the design. `src/trash.rs`
+supports macOS (`~/.Trash`) and Linux (freedesktop) and returns
+`ErrorKind::Unsupported` on **Windows** — "the Recycle Bin needs a Win32 shell
+call this tool has no binding for". Human `remove` treats that as its cue to
+fall back to `fs::remove_dir_all`. So on Windows — the consumer's only platform
+— **today's `remove` always deletes permanently**, trash-first wording
+notwithstanding.
+
+A contract that must *never* permanently delete therefore cannot be built on
+`trash_dir`. The proposal:
+
+- Move the directory into a **provider-owned recovery store**,
+  `<base_dir>/recovered/<account>-<UTC timestamp>/`, which lives on the **same
+  volume** as `accounts/` — so the move is a rename: atomic, no copy, no
+  cross-volume duplication of gigabytes.
+- **No fallback to deletion, ever.** If the rename cannot be performed, the
+  outcome is `RECOVERY_UNAVAILABLE` and the account **stays exactly where it
+  is**. There is no `--purge`, no force flag, and no permanent-deletion mode in
+  this contract at any version.
+- Settings, transcripts, plugins, `.credentials.json` and the identity pin are
+  preserved because the whole tree moves intact. Nothing inside is read,
+  filtered or rewritten.
+- The result reports `recovery_id` and the absolute `recovery_path` — a location,
+  never a credential.
+- Reclaiming space from the recovery store is deliberately **out of contract**:
+  a separate, separately-authorized decision, not a flag on a removal. There is
+  no automatic restore, purge or reclamation, in any version.
+- **The recovery store inherits the protection the account directory had.** It
+  holds `.credentials.json`, so it is created with the same restrictive
+  permissions as the managed-account root and never in a world-readable or
+  temporary location. A recovery store that cannot be created with those
+  permissions is `RECOVERY_UNAVAILABLE`, not a looser fallback.
+- **Collision-safe identity, and never a replacement.** The destination is
+  `<account>-<UTC timestamp>` plus a disambiguating suffix if that already
+  exists. An existing recovery entry is **never** replaced, merged into or
+  written through — removing the same account name twice yields two
+  independently restorable entries.
+- **Restoring is a documented manual procedure, not a command**: move the
+  recovery entry back to `accounts/<name>`, where `<name>` **must not already
+  exist**. It refuses rather than overwriting another account, the original
+  profile is preserved untouched throughout, and the identity pin returns with
+  it because the pin lives inside the directory. Routing links and the
+  configured default are *not* recreated — removal refused rather than changing
+  them, so there is nothing to undo.
+
+### Session safety — the principal feasibility question
+
+**What the locks prove, and what they do not.** The per-account lifecycle lock is
+an OS advisory lock on a file (`src/config.rs`), documented as binding "only
+cooperating writers in this binary". Holding it proves no *cooperating provider
+lifecycle operation* is in flight. It says **nothing** about whether a Claude
+session is running against that profile. Absence of a lock is not absence of
+sessions, and this proposal never treats it as such.
+
+**The one real signal, and it is upstream's.** Claude Code writes
+`<config-dir>/sessions/<pid>.json` while a session runs and removes it on exit.
+The provider only ever **reads** it (`src/sessions.rs`); it is undocumented and
+unversioned upstream state. Because each managed account has its own
+`CLAUDE_CONFIG_DIR`, a record's **location attributes the session to an account**
+— no reading of another process's memory or environment is required.
+
+**Measured on one Windows 11 workstation, 2026-11-29, Claude Code 2.1.220** (read-only
+inspection of the standard profile's registry; counts only, no private content):
+
+| Observation | Value |
+|---|---|
+| Registry records | 6 — every one with a live pid, 0 stale |
+| `claude.exe` processes | **12** |
+| Processes *with* a record | 6 |
+| Processes *without* a record | 6 — each an **outer launcher**, parent `pwsh` or `ClaudeManagerPS.LaunchHost` |
+| Recorded processes | the **inner** child of each launcher, `kind: interactive`, `entrypoint: cli` |
+| Record fields present | `pid`, `procStart`, `sessionId`, `name`, `nameSource`, `kind`, `entrypoint`, `status`, `statusUpdatedAt`, `startedAt`, `updatedAt`, `cwd`, `version`, `peerProtocol` |
+| Managed-account registries | empty (0 records) at the time of measurement |
+
+So the structure is two processes per session, one record each, and the registry
+accounted for every live interactive session on that machine at that moment.
+`procStart` alongside `pid` is what makes a liveness check robust against pid
+reuse.
+
+**A registry check is necessary but provably not sufficient.** Reading the
+target's `sessions/` directory under the lifecycle lock and refusing unless zero
+records are live by `(pid, procStart)` is the right *first* gate, and it must
+count **records**, never parsed names — the provider's `parse_live_name` requires
+a non-empty `name` and would silently under-report a nameless session, which is
+the fail-**open** direction. Any of these is `SESSION_SAFETY_UNKNOWN`, a refusal:
+the directory exists but cannot be read or enumerated; a record cannot be parsed,
+or lacks `pid`/`procStart`; or a record carries a shape this build does not
+recognize — an upstream change must never be read as "no sessions".
+
+But passing that gate does not establish safety, and the gap is not a corner
+case. **Five obstacles, each measured, and all five would have to fall:**
+
+1. **A Claude Code session cannot be attributed to an account by any channel
+   this tool can read.** The binding is an **environment variable** —
+   `claude_process.rs` sets `CLAUDE_CONFIG_DIR` through `command.env(...)` — and
+   never an argv element. That matters because argv is precisely how this tool
+   already attributes Claude *Desktop*: `desktop::parse_ps` reads
+   `--user-data-dir=` out of `ps` output. **Claude Code has no such flag**, so
+   the one attribution technique the codebase has working has no analogue here.
+   Reading another process's environment needs OS-level access this tool has no
+   binding for.
+2. **There is no process-inspection capability on this tool's primary platform
+   at all.** `Cargo.toml` carries no `sysinfo`, `windows-sys` or `winapi`, and
+   `src/` contains no `unsafe` FFI. The single existing inspector,
+   `desktop::running_instances`, opens with
+   `if !cfg!(target_os = "macos") { return Vec::new(); }` — on Windows it
+   returns **an empty list**, which is indistinguishable from "nothing is
+   running". Building an admission gate on that would be fail-open by
+   construction. This is the same absence that already makes `trash.rs`
+   unsupported on Windows.
+3. **A session need not be a process named `claude`.** `ResolvedClaude::Npm`
+   launches `node <cli.js>`, so a live session can be a `node` process. Even a
+   complete name enumeration would miss it, and excluding it would require
+   reading command lines — unavailable for any process the user cannot inspect.
+4. **The one account-attributable signal is upstream-owned and not
+   guaranteed.** Claude Code is under no contract to write
+   `sessions/<pid>.json`; the schema is undocumented and unversioned; and there
+   is a window between process start and record publication during which a live
+   session has no record. The measurement above is one version, one machine, one
+   moment.
+5. **The check-to-relocation race cannot be closed for external launches.** A
+   narrow provider-side lease would close it for launches the provider itself
+   performs, which is worth having — but it is **not** a substitute for
+   detecting pre-existing or external sessions, and a direct
+   `CLAUDE_CONFIG_DIR=… claude` started between the final check and the rename
+   is not covered by anything.
+
+**Maintenance-only removal does not rescue it either.** Requiring demonstrable
+global quiescence instead of per-account attribution sidesteps obstacle 1, but it
+depends entirely on obstacles 2 and 3 — complete enumeration plus command-line
+inspection — neither of which exists here; supplying them means a new
+third-party dependency or hand-written `unsafe` FFI in a tool that handles other
+people's credentials. And quiescence is a statement about an instant, so it still
+meets obstacle 5. Owner confirmation is explicitly **not** accepted as proof of
+quiescence.
+
+**A filesystem interlock was considered and rejected as unverifiable.** A
+no-overwrite rename of the account directory failing on open handles would be an
+interlock rather than a check — the test *being* the mutation, with no
+check-then-act window. But libuv opens files with `FILE_SHARE_DELETE`, under
+which renaming a parent directory can succeed even with descendants open, so the
+interlock may simply not engage. Confirming Claude Code's actual share mode would
+require launching a real session, which is out of bounds. An unverifiable
+mechanism cannot be a safety basis, and claiming it would be worse than having
+none.
+
+**Conclusion: the safety prerequisite is not establishable, so no executable
+removal action is exposed.** `--probe` reports `remove_supported: false` with
+`session_safety_not_establishable`. The gate is not weakened to produce a
+shippable feature, and the residual is not laundered through recoverability.
+
+**No process is ever killed, signalled or asked to exit by this contract**, and
+no session manager is introduced.
+
+### Consumer-side project references are not provider data
+
+A GUI's registered-project list is the **consumer's** own state. `claude-acc`
+neither reads nor should read it, and this contract makes no attempt to. The
+consumer must check it **itself, before dispatching**: enumerate its own
+registry, and refuse if any registered project names the target account —
+refuse, never silently reassign those projects to another account. The provider's
+`HAS_DIRECTORY_LINKS` refusal covers only *claude-acc's* own directory→account
+links, which is a different set.
+
+### Sign-out — NOT offered, for a measured reason
+
+`--probe` reports `signout_supported: false`. This is a feasibility finding, not
+an omission.
+
+Read from the installed Claude Code CLI (2.1.220, read-only binary inspection),
+`claude auth` exposes `login`, `status` (with `--json`) and
+`logout` — described as "Log out from your Anthropic account" and taking **no
+options at all**: no profile selector, no `--all`, nothing to scope it with. Its
+implementation, `performLogout({clearOnboarding, preserveInProcessTokens,
+preserveNonAnthropicAuth})`, on its default path:
+
+1. **revokes the refresh token server-side** for `claudeAiOauth` *and*
+   `designOauth`, and
+2. **deletes the entire credentials store** (`o.delete()`) — not merely the
+   Claude OAuth entry — then clears `oauthAccount` and a long list of caches.
+
+Two consequences make a safe per-profile sign-out unprovable today:
+
+- **Revocation is identity-scoped, not profile-scoped.** Two managed profiles
+  signed into the same Anthropic identity — which this tool already treats as a
+  disclosure rather than an error — share that refresh token. Signing out one
+  can invalidate the other. That directly violates "never revoke unrelated
+  accounts or shared identities".
+- **On macOS the credentials store is the shared per-user Keychain.** This repo
+  already had to defend against `claude auth login` clobbering the standard
+  account's Keychain entries (a snapshot/restore bracket plus the global
+  auth-side-effect lock). A full store `delete()` is the same collateral-damage
+  class, and **no equivalent bracket exists for logout**.
+
+The only candidate that would be profile-scoped and non-revoking is a
+provider-performed **local credential clear** — removing
+`<account>/.credentials.json` and nothing else. It is deliberately *not*
+recommended here: it leaves a valid server-side token until expiry, which is a
+security trade-off for an owner to decide explicitly, not a default to slip into
+a removal contract. If it is ever authorized, `claude auth status --json` is the
+upstream verb that could **verify** a signed-out state afterwards — and
+completion would still be reported separately from verified sign-out, exactly as
+`login_completed` is reported separately from `authenticated`.
+
+### Outcomes, refusals and exit codes
+
+Exit codes follow the existing convention exactly: `ok: true` → **0**, an
+operational refusal → **1**.
+
+| `outcome` | Meaning | `requires_reconciliation` |
+|---|---|---|
+| `removed` | Confirmed: absent from the accounts root **and** present at the recovery path | `false` |
+| `remove_refused` | A **proven pre-mutation** refusal; the relocation was never attempted and nothing changed | `false` |
+| `remove_uncertain` | Dispatched; the outcome is unconfirmed and state may have changed | `true` |
+
+The distinction between the last two is load-bearing. `remove_refused` may be
+reported **only** when the refusal is proven to precede any mutation. In
+particular, a **successful relocation whose result document then fails to
+publish is `remove_uncertain`, never a refusal** — the account has moved, and
+reporting that as "refused" would tell a consumer the opposite of the truth. It
+is the same hazard `account-action` names as `RESULT_FILE_PUBLISH_FAILED`, and it
+gets the same answer: reconcile, and **never retry automatically**. There is no
+destructive rollback — nothing attempts to move a relocated directory back to
+tidy up a reporting failure.
+
+Refusal codes, all fail-closed: `RESERVED_NAME` (`default` is never a target),
+`NAME_INVALID`, `NAME_UNSAFE`, `ACCOUNT_NOT_FOUND`, `PROFILE_NOT_CONTAINED`
+(symlink/junction/reparse redirect — reused unchanged), `IS_CONFIGURED_DEFAULT`,
+`HAS_DIRECTORY_LINKS`, `SESSION_ACTIVE`, `SESSION_SAFETY_UNKNOWN`,
+`RECOVERY_UNAVAILABLE`, `STATE_CHANGED`, `ACTION_IN_PROGRESS`, `NOT_INITIALIZED`,
+`PREVIEW_REQUIRED` (a commit without `--expect-state`), `IO_ERROR`.
+
+Note the deliberate difference from human `remove`: this contract **refuses**
+when the account is the configured default or carries directory links, where
+`remove` instead clears the default and drops the links as part of its
+transaction. Removing a GUI-visible account should not silently change routing.
+
+**Reconciliation differs from reauth's, and the field says so.**
+`reconcile_expectation: "account_absent"` — after `removed`, `list --json` must
+no longer contain the account and `doctor --json` must not audit it. A
+*reauthenticated* account reconciles to "present and authenticated"; a *removed*
+one reconciles to "expected absence". A consumer that reuses the reauth
+reconciliation path would read a correct removal as a failure. Nothing ever
+retries automatically.
+
+### Test matrix for the eventual implementation
+
+Synthetic and failure-path, against isolated scratch stores — no real account,
+credential or session:
+
+- preview mutates nothing (byte-identical store before/after, including mtimes);
+- commit without `--expect-state` → `PREVIEW_REQUIRED`; with a stale token →
+  `STATE_CHANGED`, nothing moved;
+- `default` → `RESERVED_NAME`; absent → `ACCOUNT_NOT_FOUND`; junction/symlink →
+  `PROFILE_NOT_CONTAINED`;
+- configured-default and linked accounts → refusal, and the default/links are
+  **still intact** afterwards;
+- session registry — and note the distinction an earlier revision of this
+  section got wrong. A record is **inactive** only when the process is
+  *independently established* dead: the platform's process inspection is
+  verified present **and** reports either no such pid or a pid whose start time
+  differs from `procStart`. A record whose liveness **cannot be verified** —
+  which is every record on a platform with no inspection capability — is
+  **unverifiable, not dead**, and must refuse. So: one live record →
+  `SESSION_ACTIVE`; a record established dead by verified inspection → not live;
+  a record whose liveness cannot be established, an unreadable directory, an
+  unparsable record, and a record missing `pid`/`procStart` → each
+  `SESSION_SAFETY_UNKNOWN`; a **nameless** record must still count (the
+  `parse_live_name` under-reporting trap); and a stub inspector that returns
+  "nothing running" because it cannot look must be rejected by the test rather
+  than satisfy it;
+- recovery: a store whose rename fails → `RECOVERY_UNAVAILABLE` with the account
+  untouched; a name collision in the recovery store gets a distinct destination;
+  the identity pin is present after a restore;
+- no code path reaches `fs::remove_dir_all` — asserted structurally, not by
+  inspection;
+- the probe writes nothing (store absent before → still absent after);
+- `account-action --probe` output is **unchanged**, byte for byte, so the
+  released consumer's strict v1 gate still passes.
+
+### What would have to change before any mutation is authorized
+
+Not a scope proposal — a list of blockers. **No mutation should be implemented
+while any of these stands**, and clearing them is a separate decision with its
+own authorization:
+
+1. **An attribution channel for Claude Code sessions.** Either upstream exposes
+   the resolved config directory in a way an unprivileged observer can read
+   (an argv flag, as Claude Desktop already has, or a documented per-session
+   record that includes it), or this tool gains a sanctioned way to learn which
+   profile a running process is bound to. Without one, obstacle 1 is permanent.
+2. **A real process-inspection capability, with an honest failure mode.** It
+   must distinguish "nothing is running" from "cannot look", on every platform
+   where removal is offered — the opposite of today's `running_instances`
+   returning an empty list off macOS. Whether that arrives as a vetted
+   dependency or as reviewed FFI is its own decision, in a tool that handles
+   other people's credentials.
+3. **A documented, versioned upstream session contract**, so an empty registry
+   means something a consumer may rely on rather than something observed once.
+4. **A race-free commit**, which for cooperating launches means a narrow
+   provider-side launch/removal lease, and for external launches means either an
+   interlock that is *verified* to engage or an accepted, explicitly authorized
+   residual.
+
+If removal is ever authorized after that, the first scope should still be the
+smallest: the `account-lifecycle` probe, `--dry-run` → `--expect-state` removal,
+the provider-owned recovery store, the session-safety gate, and the refusal set
+above — with sign-out in any form, local credential clearing, permanent deletion,
+recovery-store reclamation, any process-termination mechanism, any change to
+`account-action`, and any consumer change all still excluded.
+
 ## Versioning
 
 `schema_version` is per-command and starts at `1`. A consumer should refuse
