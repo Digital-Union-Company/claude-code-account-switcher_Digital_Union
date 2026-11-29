@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.1](https://github.com/Digital-Union-Company/claude-code-account-switcher_Digital_Union/compare/v0.24.0...v0.24.1) (2026-11-29)
+
+
+### Documentation
+
+* record why recoverable account removal is blocked on session safety ([#13](https://github.com/Digital-Union-Company/claude-code-account-switcher_Digital_Union/issues/13)) ([fd8bd8c](https://github.com/Digital-Union-Company/claude-code-account-switcher_Digital_Union/commit/fd8bd8c2657fd86c77f94064521e3d977b79b273))
+
 ## [0.24.0](https://github.com/Digital-Union-Company/claude-code-account-switcher_Digital_Union/compare/v0.23.0...v0.24.0) (2026-11-28)
 
 
