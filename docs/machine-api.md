@@ -853,6 +853,26 @@ Re-validation happens again under the locks in the established order, per-accoun
 **lifecycle → routing**: the token prevents acting on a stale *view*, and never
 substitutes for re-checking.
 
+> **Unresolved, and recorded here rather than resolved.** The preview above is
+> specified as **non-mutating**, yet the directory-identity binding just
+> described requires a provider-owned marker **written during the preview**.
+> Those two cannot both hold: a read-only preview cannot also write an identity
+> marker without an **explicitly specified exception**. The same question covers
+> the preview's lifecycle-lock file and its result file — both are writes
+> performed by an operation documented as read-only.
+>
+> Three ways out, none chosen here. Derive the binding purely from **existing**
+> filesystem metadata and write nothing — which is the model
+> `link --json --dry-run` already follows, where `expected_state` is a
+> fingerprint of existing inputs and the preview writes nothing at all. Or
+> declare a **narrow, explicitly enumerated** exception to the read-only
+> contract, stating exactly what a preview may create, where, and how it is
+> cleaned up on every exit path. Or bind only at **commit** time and accept the
+> weaker guarantee that follows.
+>
+> Deciding this is future work. It is not required while removal is blocked, and
+> no design round is being run for it now.
+
 Lock order is the established one, per-account **lifecycle → routing**, matching
 `add`/`login`/`remove`/`account-action`, so no new cycle is introduced. The
 routing lock is held only for the bounded transaction, never across a prompt.
