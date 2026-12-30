@@ -17,6 +17,8 @@ mod powershell;
 mod resolve;
 mod seed;
 mod sessions;
+#[cfg(test)]
+mod test_scratch;
 mod trash;
 mod vscode;
 mod windows_invocation;

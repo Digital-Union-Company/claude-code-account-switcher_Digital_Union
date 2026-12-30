@@ -30,18 +30,14 @@ fn claude_acc() -> &'static str {
     env!("CARGO_BIN_EXE_claude-acc")
 }
 
-/// A scratch root with the spelling a process cwd would have: canonical
-/// (macOS reaches its temp dir through the `/var` symlink), minus Windows's
-/// `\\?\` prefix.
-fn scratch(tag: &str) -> PathBuf {
-    let base = std::env::temp_dir().join(format!("cc-sjson-bin-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
-    let text = fs::canonicalize(&base)
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+#[path = "../src/test_scratch.rs"]
+mod test_scratch;
+use test_scratch::Scratch;
+
+/// A create-new scratch root in the spelling a process cwd would have,
+/// removed when dropped (src/test_scratch.rs).
+fn scratch(tag: &str) -> Scratch {
+    Scratch::new(&format!("sjson-bin-{tag}"))
 }
 
 /// The documented mapping, for ASCII test paths: every non-alphanumeric
@@ -68,7 +64,7 @@ fn transcript(dir: &Path, id: &str, secs: u64) {
 
 /// An initialized store holding accounts `work` and `other`, both with a
 /// session under the project's key, plus that project directory.
-fn world(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+fn world(tag: &str) -> (Scratch, PathBuf, PathBuf) {
     let root = scratch(tag);
     let home = root.join("switch");
     let project = root.join("proj");
@@ -181,12 +177,11 @@ fn one_document_for_one_account_and_nothing_written() {
     assert!(!r.stdout.contains(ID_B), "another account leaked");
     assert!(!r.stdout.contains("SECRET"), "transcript content leaked");
     assert_eq!(snapshot(&root), before, "the store was modified");
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn an_omitted_path_means_the_working_directory() {
-    let (root, home, project) = world("cwd");
+    let (_root, home, project) = world("cwd");
     let r = run(
         &home,
         &project,
@@ -194,7 +189,6 @@ fn an_omitted_path_means_the_working_directory() {
     );
     assert_eq!(r.code, 0, "{}", r.stdout);
     assert_eq!(doc(&r)["query_path"], project.to_str().unwrap());
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -207,7 +201,6 @@ fn a_missing_store_is_reported_and_stays_absent() {
     assert_eq!(d["ok"], false);
     assert_eq!(d["error"]["code"], "ACCOUNT_NOT_FOUND");
     assert!(!home.exists(), "the store was created");
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -228,7 +221,6 @@ fn a_legacy_store_is_not_migrated_or_initialized() {
         "/old/dir=work\n"
     );
     assert_eq!(snapshot(&root), before);
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -282,7 +274,6 @@ fn errors_are_one_document_exit_one_and_write_nothing() {
     }
     assert_eq!(snapshot(&root), before);
     let _ = project;
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -302,7 +293,6 @@ fn invalid_flag_combinations_are_usage_errors_and_create_nothing() {
         assert!(r.stdout.is_empty(), "{args:?}: {}", r.stdout);
     }
     assert!(!home.exists());
-    let _ = fs::remove_dir_all(&root);
 }
 
 /// The human listing is unchanged: same rows, still initializes its store.
@@ -330,5 +320,4 @@ fn the_human_listing_is_unchanged() {
         stdout.contains(ID_B) && stdout.contains("other"),
         "{stdout}"
     );
-    let _ = fs::remove_dir_all(&root);
 }

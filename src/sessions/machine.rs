@@ -8,8 +8,13 @@
 //! what to offer. Everything here either answers exactly or refuses with a
 //! typed reason:
 //!
-//! - **One account.** Only the requested account's own directory is touched;
-//!   no other account is listed, stat'ed or opened.
+//! - **One account.** Only the requested account's own directory chain is
+//!   touched; no other account is listed, stat'ed or opened.
+//! - **No redirected storage.** Every ancestor of the store root (or of the
+//!   standard directory), from the filesystem root down, and every directory
+//!   of the account's chain is stat'ed without following it before anything
+//!   inside is listed. A link anywhere in it is refused; there is no trusted
+//!   prefix and no platform exemption, and nothing is canonicalized.
 //! - **Metadata only.** [`MetaFs`] can list a directory's entry names and
 //!   stat a path without following it. It has no way to open a file, so no
 //!   transcript, credential or `.claude.json` can be read through it.
@@ -32,9 +37,10 @@
 //! snapshot or race-proof containment; it claims that every step it did take
 //! refused to follow a link and refused to guess.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Upstream truncates a converted folder name longer than this and appends a
@@ -305,8 +311,18 @@ fn windows_component_is_ambiguous(component: &str) -> bool {
         .unwrap_or(component)
         .trim_end_matches(' ')
         .to_ascii_uppercase();
+    // Microsoft's Win32 naming rules reserve COM1–COM9 and LPT1–LPT9 and,
+    // because Windows reads the ISO 8859-1 superscript digits as digits,
+    // COM¹ COM² COM³ and LPT¹ LPT² LPT³ — in every directory and with any
+    // extension. COM0 and LPT0 are not reserved.
     let numbered = |prefix: &str| {
-        stem.len() == 4 && stem.starts_with(prefix) && matches!(stem.as_bytes()[3], b'1'..=b'9')
+        stem.strip_prefix(prefix).is_some_and(|rest| {
+            let mut digits = rest.chars();
+            matches!(
+                (digits.next(), digits.next()),
+                (Some('1'..='9' | '\u{B9}' | '\u{B2}' | '\u{B3}'), None)
+            )
+        })
     };
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
 }
@@ -611,7 +627,39 @@ fn io_reason(e: &io::Error) -> &'static str {
     }
 }
 
-/// Validate the account's directory chain and return its config directory.
+/// A storage path the walk can reason about lexically: absolute, with no
+/// `..` component (whose meaning would depend on resolving a link). Storage
+/// paths come from claude-acc's own configuration, never from the query.
+fn storage_path_is_plain(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|c| !matches!(c, Component::CurDir | Component::ParentDir))
+}
+
+/// Stat every strict ancestor of `dir`, from the filesystem root down,
+/// without following anything, and report the first one that is not a plain
+/// directory. Nothing is trusted implicitly: there is no exempt prefix, so a
+/// store or standard directory reached through a symlinked or reparse-point
+/// ancestor (macOS's `/var` → `/private/var`, a `/home` symlink) is refused
+/// rather than followed into wherever it points.
+fn ancestors_state(fs: &dyn MetaFs, dir: &Path) -> DirState {
+    let ancestors: Vec<&Path> = dir.ancestors().skip(1).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match dir_state(fs, ancestor) {
+            DirState::Dir => {}
+            other => return other,
+        }
+    }
+    DirState::Dir
+}
+
+/// Validate the account's directory chain — every ancestor from the
+/// filesystem root down, then the store and account directories themselves —
+/// before anything inside it is listed, and return its config directory.
 fn locate_account(fs: &dyn MetaFs, account: &AccountLocation) -> Result<PathBuf, ListError> {
     match account {
         AccountLocation::Managed {
@@ -619,6 +667,22 @@ fn locate_account(fs: &dyn MetaFs, account: &AccountLocation) -> Result<PathBuf,
             accounts_dir,
             account_dir,
         } => {
+            if !storage_path_is_plain(store_root) {
+                return Err(ListError::StoreUnreadable {
+                    stage: "store_root",
+                    reason: "ambiguous_path",
+                });
+            }
+            match ancestors_state(fs, store_root) {
+                DirState::Dir => {}
+                DirState::Missing => return Err(ListError::AccountNotFound),
+                other => {
+                    return Err(ListError::StoreUnreadable {
+                        stage: "store_ancestor",
+                        reason: other.reason(),
+                    });
+                }
+            }
             for (stage, dir) in [("store_root", store_root), ("accounts_dir", accounts_dir)] {
                 match dir_state(fs, dir) {
                     DirState::Dir => {}
@@ -633,7 +697,17 @@ fn locate_account(fs: &dyn MetaFs, account: &AccountLocation) -> Result<PathBuf,
             }
             account_dir_state(fs, account_dir)
         }
-        AccountLocation::Standard(Some(dir)) => account_dir_state(fs, dir),
+        AccountLocation::Standard(Some(dir)) => {
+            if !storage_path_is_plain(dir) {
+                return Err(incomplete("account_dir", "ambiguous_path"));
+            }
+            match ancestors_state(fs, dir) {
+                DirState::Dir => {}
+                DirState::Missing => return Err(ListError::AccountNotFound),
+                other => return Err(incomplete("account_ancestor", other.reason())),
+            }
+            account_dir_state(fs, dir)
+        }
         AccountLocation::Standard(None) => Err(ListError::AccountNotFound),
     }
 }
@@ -648,8 +722,9 @@ fn account_dir_state(fs: &dyn MetaFs, dir: &Path) -> Result<PathBuf, ListError> 
 }
 
 /// List the sessions one account stores under `key`, newest first. Touches
-/// only that account's directory chain, its `projects/` directory, the one
-/// matching project folder and the eligible entries inside it.
+/// only the ancestors of its storage location (stat only), that account's
+/// directory chain, its `projects/` directory, the one matching project
+/// folder and the eligible entries inside it.
 pub fn list_account_sessions(
     fs: &dyn MetaFs,
     account: &AccountLocation,
@@ -694,6 +769,7 @@ pub fn list_account_sessions(
     }
 
     let mut sessions: Vec<SessionMeta> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut ignored_entries: u64 = 0;
     let entries = fs
         .read_dir_names(&folder)
@@ -706,6 +782,12 @@ pub fn list_account_sessions(
             ignored_entries += 1;
             continue;
         };
+        // One directory cannot hold one name twice; a listing that says it
+        // does is not trustworthy, and picking one occurrence would be a
+        // guess. Refuse before examining either.
+        if !seen.insert(id.to_string()) {
+            return Err(incomplete("entry", "duplicate_session_id"));
+        }
         let meta = fs
             .symlink_metadata(&folder.join(&name))
             .map_err(|e| incomplete("entry", io_reason(&e)))?;
@@ -840,6 +922,7 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{Fault, FaultFs};
     use super::*;
+    use crate::test_scratch::Scratch;
     use std::fs;
     use std::time::Duration;
 
@@ -1025,6 +1108,55 @@ mod tests {
     }
 
     #[test]
+    fn superscript_com_and_lpt_device_names_are_ambiguous() {
+        // Microsoft's Win32 naming rules: Windows reads ¹ ² ³ as digits, so
+        // COM¹–COM³ and LPT¹–LPT³ are reserved too, in any case and with
+        // any extension. Classified lexically: no filesystem access.
+        for name in [
+            "COM\u{B9}",
+            "COM\u{B2}",
+            "COM\u{B3}",
+            "LPT\u{B9}",
+            "LPT\u{B2}",
+            "LPT\u{B3}",
+            "com\u{B9}",
+            "Lpt\u{B3}",
+            "COM\u{B2}.txt",
+            "lpt\u{B9}.tar.gz",
+            "COM\u{B3} .log",
+        ] {
+            assert!(windows_component_is_ambiguous(name), "{name}");
+            let raw = format!("C:\\a\\{name}");
+            assert_eq!(key(&raw, W), Err(KeyRefusal::AmbiguousPath), "{raw}");
+        }
+    }
+
+    #[test]
+    fn names_that_only_resemble_superscript_devices_stay_valid() {
+        for name in [
+            "COM\u{2074}",     // superscript four: not reserved
+            "LPT\u{2070}",     // superscript zero
+            "COM\u{B9}\u{B9}", // two digits
+            "COM1\u{B9}",
+            "LPT\u{B9}x",
+            "XCOM\u{B9}",
+            "COM10",
+            "LPT0",
+            "COMS",
+            "a\u{B9}",
+        ] {
+            assert!(!windows_component_is_ambiguous(name), "{name}");
+            assert!(key(&format!("C:\\a\\{name}"), W).is_ok(), "{name}");
+        }
+        // The plain numbered forms keep their existing treatment.
+        for name in ["COM1", "com9.txt", "LPT5", "lpt1.tar.gz"] {
+            assert!(windows_component_is_ambiguous(name), "{name}");
+        }
+        // POSIX has no device names: the same spelling is ordinary there.
+        assert!(key("/a/COM\u{B9}", P).is_ok());
+    }
+
+    #[test]
     fn posix_double_slashes_are_ambiguous() {
         for raw in ["//srv/x", "/a//b"] {
             assert_eq!(key(raw, P), Err(KeyRefusal::AmbiguousPath), "{raw}");
@@ -1146,17 +1278,9 @@ mod tests {
     const ID_B: &str = "7f3c0b12-9a4e-4d1b-8c2e-5b6a7d8e9f01";
     const ID_C: &str = "aaaaaaaa-0000-4000-8000-000000000003";
 
-    /// A scratch root, canonicalized so a platform temp dir reached through a
-    /// symlink (macOS `/var`) does not read as a link in the path.
-    fn scratch(tag: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("cc-smachine-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        let canonical = fs::canonicalize(&base).unwrap();
-        // Windows canonicalize gives `\\?\C:\...`; strip it back to the
-        // spelling a process cwd would have.
-        let text = canonical.to_string_lossy().to_string();
-        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+    /// A create-new scratch root, removed when dropped (crate::test_scratch).
+    fn scratch(tag: &str) -> Scratch {
+        Scratch::new(&format!("smachine-{tag}"))
     }
 
     fn write_at(path: &Path, secs: u64) {
@@ -1172,7 +1296,7 @@ mod tests {
     /// A managed account `work` with `projects/<key>/` holding two sessions
     /// and some irrelevant entries.
     struct Store {
-        root: PathBuf,
+        root: Scratch,
         location: AccountLocation,
         project_dir: PathBuf,
     }
@@ -1226,7 +1350,6 @@ mod tests {
         assert_eq!(ids, vec![ID_A, ID_B]);
         assert_eq!(got.sessions[0].modified_epoch, 2_000_000_000);
         assert_eq!(got.sessions[0].size_bytes, 19);
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -1236,7 +1359,6 @@ mod tests {
         let got = list(&RealFs, &s).unwrap();
         let ids: Vec<&str> = got.sessions.iter().map(|x| x.session_id.as_str()).collect();
         assert_eq!(ids, vec![ID_A, ID_C, ID_B]);
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -1258,7 +1380,6 @@ mod tests {
         let got = list(&fs, &s).unwrap();
         assert_eq!(got.sessions[0].session_id, ID_A);
         assert_eq!(got.sessions[0].modified_epoch, 2_100_000_000);
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -1266,7 +1387,6 @@ mod tests {
         let s = store("noprojects");
         fs::remove_dir_all(account_dir(&s).join("projects")).unwrap();
         assert_eq!(list(&RealFs, &s).unwrap(), Listing::absent());
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -1274,7 +1394,6 @@ mod tests {
         let s = store("nokey");
         let got = list_account_sessions(&RealFs, &s.location, "C--elsewhere", P).unwrap();
         assert_eq!(got, Listing::absent());
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -1286,7 +1405,6 @@ mod tests {
         assert!(got.project_folder_found);
         assert!(got.sessions.is_empty());
         assert_eq!(got.ignored_entries, 0);
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -1296,7 +1414,6 @@ mod tests {
         let got = list(&RealFs, &s).unwrap();
         assert_eq!(got.sessions.len(), 2);
         assert_eq!(got.ignored_entries, 4);
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -1319,7 +1436,6 @@ mod tests {
         );
         // Posix matching is exact, so the same names leave exactly one.
         assert!(list_account_sessions(&fs, &s.location, KEY, P).is_ok());
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -1422,7 +1538,6 @@ mod tests {
             let fs = FaultFs::with(vec![(at, fault)]);
             assert_eq!(list(&fs, &s), Err(want), "{label}");
         }
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -1437,7 +1552,6 @@ mod tests {
                 .borrow()
                 .contains(&s.project_dir.join("agent-1234.jsonl"))
         );
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     // --- account chain ------------------------------------------------------
@@ -1487,7 +1601,6 @@ mod tests {
             list_account_sessions(&RealFs, &AccountLocation::Standard(None), KEY, P),
             Err(ListError::AccountNotFound)
         );
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -1541,7 +1654,6 @@ mod tests {
             let fs = FaultFs::with(vec![(at, fault)]);
             assert_eq!(list(&fs, &s), Err(want));
         }
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -1551,7 +1663,217 @@ mod tests {
         let standard = AccountLocation::Standard(Some(account_dir(&s)));
         let got = list_account_sessions(&RealFs, &standard, KEY, P).unwrap();
         assert_eq!(got.sessions.len(), 2);
-        let _ = fs::remove_dir_all(&s.root);
+    }
+
+    // --- storage ancestors ----------------------------------------------
+
+    #[test]
+    fn a_redirected_ancestor_above_the_managed_store_is_refused_unentered() {
+        let s = store("anc-managed");
+        // `s.root` is a strict ancestor of the store root (`s.root/switch`).
+        let fs = FaultFs::with(vec![(s.root.to_path_buf(), Fault::MetaAs(EntryKind::Link))]);
+        assert_eq!(
+            list(&fs, &s),
+            Err(ListError::StoreUnreadable {
+                stage: "store_ancestor",
+                reason: "reparse_point",
+            })
+        );
+        assert!(
+            !fs.touched_any_under(&s.root.join("switch")),
+            "nothing at or below the store root was inspected"
+        );
+    }
+
+    #[test]
+    fn a_redirected_ancestor_above_the_standard_directory_is_refused_unentered() {
+        let s = store("anc-standard");
+        let standard_dir = s.root.join("standard").join(".claude");
+        fs::create_dir_all(standard_dir.join("projects").join(KEY)).unwrap();
+        write_at(
+            &standard_dir
+                .join("projects")
+                .join(KEY)
+                .join(format!("{ID_A}.jsonl")),
+            2_000_000_000,
+        );
+        let standard = AccountLocation::Standard(Some(standard_dir.clone()));
+        let link_at = s.root.join("standard");
+        let fs = FaultFs::with(vec![(link_at, Fault::MetaAs(EntryKind::Link))]);
+        assert_eq!(
+            list_account_sessions(&fs, &standard, KEY, P),
+            Err(ListError::Incomplete {
+                stage: "account_ancestor",
+                reason: "reparse_point",
+            })
+        );
+        assert!(!fs.touched_any_under(&standard_dir));
+        // The same hierarchy, unredirected, lists normally.
+        let ok = list_account_sessions(&RealFs, &standard, KEY, P).unwrap();
+        assert_eq!(ok.sessions.len(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_ancestor_is_typed_never_empty() {
+        let s = store("anc-unreadable");
+        let fs = FaultFs::with(vec![(
+            s.root.to_path_buf(),
+            Fault::Meta(io::ErrorKind::PermissionDenied),
+        )]);
+        assert_eq!(
+            list(&fs, &s),
+            Err(ListError::StoreUnreadable {
+                stage: "store_ancestor",
+                reason: "unreadable",
+            })
+        );
+        let standard = AccountLocation::Standard(Some(account_dir(&s)));
+        assert_eq!(
+            list_account_sessions(&fs, &standard, KEY, P),
+            Err(ListError::Incomplete {
+                stage: "account_ancestor",
+                reason: "unreadable",
+            })
+        );
+        // A non-directory ancestor is typed too.
+        let fs = FaultFs::with(vec![(s.root.to_path_buf(), Fault::MetaAs(EntryKind::File))]);
+        assert_eq!(
+            list(&fs, &s),
+            Err(ListError::StoreUnreadable {
+                stage: "store_ancestor",
+                reason: "not_directory",
+            })
+        );
+    }
+
+    #[test]
+    fn an_ordinary_hierarchy_has_every_ancestor_checked_from_the_root() {
+        let s = store("anc-ordinary");
+        let fs = FaultFs::default();
+        assert_eq!(list(&fs, &s).unwrap().sessions.len(), 2);
+        let touched = fs.touched.borrow();
+        let AccountLocation::Managed { store_root, .. } = &s.location else {
+            unreachable!()
+        };
+        for ancestor in store_root.ancestors().skip(1) {
+            assert!(touched.contains(&ancestor.to_path_buf()), "{ancestor:?}");
+        }
+        // Root first: the walk descends, it does not climb.
+        let first = store_root.ancestors().last().unwrap();
+        assert_eq!(touched.first().map(PathBuf::as_path), Some(first));
+    }
+
+    #[test]
+    fn a_missing_ancestor_is_not_found_and_creates_nothing() {
+        let s = store("anc-missing");
+        let absent = s.root.join("absent").join("deeper").join("switch");
+        let missing = AccountLocation::Managed {
+            store_root: absent.clone(),
+            accounts_dir: absent.join("accounts"),
+            account_dir: absent.join("accounts").join("work"),
+        };
+        assert_eq!(
+            list_account_sessions(&RealFs, &missing, KEY, P),
+            Err(ListError::AccountNotFound)
+        );
+        let standard = AccountLocation::Standard(Some(absent.join(".claude")));
+        assert_eq!(
+            list_account_sessions(&RealFs, &standard, KEY, P),
+            Err(ListError::AccountNotFound)
+        );
+        assert!(!s.root.join("absent").exists());
+    }
+
+    #[test]
+    fn a_relative_or_dotted_storage_path_is_refused_without_access() {
+        for root in [
+            PathBuf::from("switch"),
+            PathBuf::from("a").join("..").join("b"),
+        ] {
+            let fs = FaultFs::default();
+            let managed = AccountLocation::Managed {
+                store_root: root.clone(),
+                accounts_dir: root.join("accounts"),
+                account_dir: root.join("accounts").join("work"),
+            };
+            assert_eq!(
+                list_account_sessions(&fs, &managed, KEY, P),
+                Err(ListError::StoreUnreadable {
+                    stage: "store_root",
+                    reason: "ambiguous_path",
+                })
+            );
+            let standard = AccountLocation::Standard(Some(root.join(".claude")));
+            assert_eq!(
+                list_account_sessions(&fs, &standard, KEY, P),
+                Err(ListError::Incomplete {
+                    stage: "account_dir",
+                    reason: "ambiguous_path",
+                })
+            );
+            assert!(fs.touched.borrow().is_empty(), "{root:?}");
+        }
+        // `..` inside an absolute path is refused as well.
+        let s = store("anc-dotdot");
+        let dotted = s.root.join("switch").join("..").join("switch");
+        let managed = AccountLocation::Managed {
+            store_root: dotted.clone(),
+            accounts_dir: dotted.join("accounts"),
+            account_dir: dotted.join("accounts").join("work"),
+        };
+        assert_eq!(
+            list_account_sessions(&RealFs, &managed, KEY, P),
+            Err(ListError::StoreUnreadable {
+                stage: "store_root",
+                reason: "ambiguous_path",
+            })
+        );
+    }
+
+    // --- duplicate entries --------------------------------------------------
+
+    #[test]
+    fn a_duplicate_eligible_name_fails_closed_with_no_partial_list() {
+        let s = store("dup");
+        let name = OsString::from(format!("{ID_A}.jsonl"));
+        let other = OsString::from(format!("{ID_B}.jsonl"));
+        for listing in [
+            vec![name.clone(), name.clone()],
+            vec![name.clone(), other.clone(), name.clone()],
+            vec![
+                other.clone(),
+                name.clone(),
+                OsString::from("junk"),
+                name.clone(),
+            ],
+        ] {
+            let fs = FaultFs::with(vec![(s.project_dir.clone(), Fault::List(listing))]);
+            assert_eq!(
+                list(&fs, &s),
+                Err(ListError::Incomplete {
+                    stage: "entry",
+                    reason: "duplicate_session_id",
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn names_that_differ_from_a_session_id_are_not_duplicates() {
+        // An upper-case spelling is not canonical, so it is ignored, never
+        // treated as a second copy of the same id.
+        let s = store("dup-case");
+        let fs = FaultFs::with(vec![(
+            s.project_dir.clone(),
+            Fault::List(vec![
+                OsString::from(format!("{ID_A}.jsonl")),
+                OsString::from(format!("{}.jsonl", ID_A.to_ascii_uppercase())),
+                OsString::from(format!("{ID_B}.jsonl")),
+            ]),
+        )]);
+        let got = list(&fs, &s).unwrap();
+        assert_eq!(got.sessions.len(), 2);
+        assert_eq!(got.ignored_entries, 1);
     }
 
     #[test]
@@ -1571,7 +1893,6 @@ mod tests {
         let got = list(&fs, &s).unwrap();
         assert_eq!(got.sessions[0].modified_epoch, 2_000_000_000);
         assert!(!fs.touched_any_under(&accounts_dir.join("other")));
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     // --- query path ---------------------------------------------------------
@@ -1601,19 +1922,18 @@ mod tests {
             Err(QueryPathError::NotFound)
         );
         let fs_fault = FaultFs::with(vec![(
-            root.clone(),
+            root.to_path_buf(),
             Fault::Meta(io::ErrorKind::PermissionDenied),
         )]);
         assert_eq!(
             check_query_path(&fs_fault, &native(&dir), style),
             Err(QueryPathError::Unreadable)
         );
-        let fs_link = FaultFs::with(vec![(root.clone(), Fault::MetaAs(EntryKind::Link))]);
+        let fs_link = FaultFs::with(vec![(root.to_path_buf(), Fault::MetaAs(EntryKind::Link))]);
         assert_eq!(
             check_query_path(&fs_link, &native(&dir), style),
             Err(QueryPathError::ReparsePoint)
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1672,7 +1992,6 @@ mod tests {
             list(&RealFs, &s),
             Err(incomplete("projects_dir", "reparse_point"))
         );
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[cfg(unix)]
@@ -1685,7 +2004,6 @@ mod tests {
         fs::set_permissions(&transcript, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::read(&transcript).is_ok() {
             eprintln!("skipped: permissions are not enforced for this user");
-            let _ = fs::remove_dir_all(&s.root);
             return;
         }
         // A transcript nobody may read is still listed: it is never opened.
@@ -1699,7 +2017,119 @@ mod tests {
         );
         fs::set_permissions(&projects, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&transcript, fs::Permissions::from_mode(0o644)).unwrap();
-        let _ = fs::remove_dir_all(&s.root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_symlinked_ancestor_above_the_store_is_refused_and_the_real_path_works() {
+        use std::os::unix::fs::symlink;
+        let s = store("anc-os-link");
+        let alias = s.root.join("alias");
+        symlink(s.root.path(), &alias).unwrap();
+        let via_alias = alias.join("switch");
+        let managed = AccountLocation::Managed {
+            store_root: via_alias.clone(),
+            accounts_dir: via_alias.join("accounts"),
+            account_dir: via_alias.join("accounts").join("work"),
+        };
+        let fs = FaultFs::default();
+        assert_eq!(
+            list_account_sessions(&fs, &managed, KEY, P),
+            Err(ListError::StoreUnreadable {
+                stage: "store_ancestor",
+                reason: "reparse_point",
+            })
+        );
+        assert!(
+            !fs.touched_any_under(&via_alias),
+            "the link was not followed"
+        );
+        let standard = AccountLocation::Standard(Some(via_alias.join("accounts").join("work")));
+        assert_eq!(
+            list_account_sessions(&RealFs, &standard, KEY, P),
+            Err(ListError::Incomplete {
+                stage: "account_ancestor",
+                reason: "reparse_point",
+            })
+        );
+        // The same store through its real spelling lists normally.
+        assert_eq!(list(&RealFs, &s).unwrap().sessions.len(), 2);
+    }
+
+    /// macOS reaches its per-user temp directory through `/var` →
+    /// `/private/var`. A store spelled through that alias is refused like any
+    /// other link — there is no platform exemption — and the canonical
+    /// `/private/var/...` spelling of the same directory is accepted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_var_alias_is_refused_and_its_canonical_spelling_accepted() {
+        let s = store("anc-macos");
+        let canonical = s.root.path().to_path_buf();
+        if !canonical.starts_with("/private/var") || !Path::new("/var").is_symlink() {
+            eprintln!("skipped: the temp directory is not reached through /var here");
+            return;
+        }
+        let aliased = Path::new("/var").join(canonical.strip_prefix("/private/var").unwrap());
+        assert!(aliased.is_dir(), "the alias resolves to the same directory");
+        let via = |root: &Path| {
+            let sw = root.join("switch");
+            AccountLocation::Managed {
+                store_root: sw.clone(),
+                accounts_dir: sw.join("accounts"),
+                account_dir: sw.join("accounts").join("work"),
+            }
+        };
+        assert_eq!(
+            list_account_sessions(&RealFs, &via(&aliased), KEY, P),
+            Err(ListError::StoreUnreadable {
+                stage: "store_ancestor",
+                reason: "reparse_point",
+            })
+        );
+        assert_eq!(
+            list_account_sessions(&RealFs, &via(&canonical), KEY, P)
+                .unwrap()
+                .sessions
+                .len(),
+            2
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_real_junction_ancestor_above_the_store_is_refused_unentered() {
+        let s = store("anc-os-junction");
+        let alias = s.root.join("alias");
+        assert!(junction(&alias, s.root.path()), "mklink /J failed");
+        let via_alias = alias.join("switch");
+        let managed = AccountLocation::Managed {
+            store_root: via_alias.clone(),
+            accounts_dir: via_alias.join("accounts"),
+            account_dir: via_alias.join("accounts").join("work"),
+        };
+        let fs = FaultFs::default();
+        assert_eq!(
+            list_account_sessions(&fs, &managed, KEY, W),
+            Err(ListError::StoreUnreadable {
+                stage: "store_ancestor",
+                reason: "reparse_point",
+            })
+        );
+        assert!(
+            !fs.touched_any_under(&via_alias),
+            "the junction was not followed"
+        );
+        let standard = AccountLocation::Standard(Some(via_alias.join("accounts").join("work")));
+        assert_eq!(
+            list_account_sessions(&RealFs, &standard, KEY, W),
+            Err(ListError::Incomplete {
+                stage: "account_ancestor",
+                reason: "reparse_point",
+            })
+        );
+        assert_eq!(list(&RealFs, &s).unwrap().sessions.len(), 2);
+        // Remove this test's own junction link before the scratch drop.
+        fs::remove_dir(&alias).unwrap();
     }
 
     #[cfg(windows)]
@@ -1738,7 +2168,6 @@ mod tests {
             list_account_sessions(&RealFs, &s.location, "C--linked", PathStyle::Windows),
             Err(incomplete("project_dir", "reparse_point"))
         );
-        let _ = fs::remove_dir_all(&s.root);
     }
 
     #[cfg(windows)]
@@ -1754,6 +2183,5 @@ mod tests {
             Ok(()) => assert_eq!(list(&RealFs, &s), Err(incomplete("entry", "reparse_point"))),
             Err(e) => eprintln!("skipped: cannot create a symlink here ({e})"),
         }
-        let _ = fs::remove_dir_all(&s.root);
     }
 }

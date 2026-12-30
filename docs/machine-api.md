@@ -353,7 +353,10 @@ reported for diagnostics; the mapping is claude-acc's to apply.
 
 Sessions are ordered by `last_modified` (as emitted, to the second) newest
 first, then by `session_id`. Only regular files with an exact
-`<lower-case-uuid>.jsonl` name are sessions; there are no duplicate rows.
+`<lower-case-uuid>.jsonl` name are sessions; there are no duplicate rows —
+a directory listing that names the same id twice is refused
+(`ENUMERATION_INCOMPLETE`, `duplicate_session_id`), never reconciled by
+picking one.
 Nothing describes a title, prompt, summary or content, another account, a
 config-directory path, liveness or ownership.
 
@@ -389,7 +392,7 @@ an empty list — and `details.reason` says why:
 | `invalid_unicode` | The path is not valid Unicode |
 | `verbatim_path` | A `\\?\`, `\\.\` or `\??\` verbatim or device path |
 | `unc_path` | A UNC path (`\\server\share\...`) — refused before anything touches it, so it never becomes network I/O |
-| `ambiguous_path` | A spelling that depends on more than the string or that Windows would rewrite: drive-relative (`C:x`), rooted on the current drive (`\x`), a doubled separator, a component ending in `.` or space, a stream (`a:b`), wildcard or control character, a DOS device name (`NUL`, `COM1`, ...), or a leading `//` on POSIX |
+| `ambiguous_path` | A spelling that depends on more than the string or that Windows would rewrite: drive-relative (`C:x`), rooted on the current drive (`\x`), a doubled separator, a component ending in `.` or space, a stream (`a:b`), wildcard or control character, a DOS device name (`NUL`, `COM1`, ..., and the superscript `COM¹`–`COM³`, `LPT¹`–`LPT³` that Windows also reserves, with or without an extension), or a leading `//` on POSIX |
 | `relative_component` | A `.` or `..` component — checked before anything could normalize it away |
 | `reparse_point_in_path` | The directory or one of its ancestors is a symlink, or on Windows any reparse point (junction, mount point, cloud-file placeholder) |
 
@@ -408,17 +411,48 @@ operating-system error text appear in it or in `details`.
 | `PATH_UNREADABLE` | `{}` | It, or an ancestor, could not be inspected — kept apart from `PATH_NOT_FOUND` so an access failure never reads as absence |
 | `PROJECT_KEY_UNSUPPORTED` | `{ "reason": ... }` | Outside the supported subset (table above) |
 | `PROJECT_KEY_AMBIGUOUS` | `{ "matching_folders": n }` | More than one folder in `projects/` matches the key (on Windows, case variants in a case-sensitive directory). Only the count is reported |
-| `CONFIG_STORE_UNREADABLE` | `{ "stage", "reason" }` | claude-acc's own store root or `accounts/` could not be inspected (`stage`: `store_root`, `accounts_dir`) |
+| `CONFIG_STORE_UNREADABLE` | `{ "stage", "reason" }` | claude-acc's own store root, one of its ancestors, or `accounts/` could not be inspected or is not a plain directory (`stage`: `store_ancestor`, `store_root`, `accounts_dir`) |
 | `ENUMERATION_INCOMPLETE` | `{ "stage", "reason" }` | The account's session storage could not be enumerated completely |
 
-`ENUMERATION_INCOMPLETE` stages: `account_dir`, `projects_dir`, `project_dir`,
-`entry`. Reasons (shared with `CONFIG_STORE_UNREADABLE`): `unreadable`,
-`reparse_point` (a symlink or reparse point where a directory or transcript
-was expected — never followed, so it cannot lead into another account),
-`not_directory`, `vanished` (an entry seen in a listing was gone when
-examined), and `invalid_timestamp` (a transcript's modification time is
-unreadable or outside what RFC 3339 can express). A key folder that does not
-exist when first looked up is `project_folder: "absent"`, not an error.
+`ENUMERATION_INCOMPLETE` stages: `account_ancestor` (for `default`, an
+ancestor of the standard directory), `account_dir`, `projects_dir`,
+`project_dir`, `entry`. Reasons (shared with `CONFIG_STORE_UNREADABLE`):
+
+- `unreadable` — it could not be inspected;
+- `reparse_point` — a symlink or reparse point where a plain directory or
+  transcript was expected; never followed, so it cannot lead into another
+  account or anywhere else;
+- `not_directory`;
+- `vanished` — an entry seen in a listing was gone when examined;
+- `ambiguous_path` — the configured storage location itself (the store root
+  from `CLAUDE_SWITCH_HOME`, or the standard directory) is not absolute or
+  contains a `.` or `..` component (stages `store_root`, `account_dir`);
+- `invalid_timestamp` — a transcript's modification time is unreadable or
+  outside what RFC 3339 can express;
+- `duplicate_session_id` — the listing named one eligible id more than once
+  (stage `entry`).
+
+A key folder that does not exist when first looked up is
+`project_folder: "absent"`, not an error. A storage location that does not
+exist — the store, any of its ancestors, or the account — is
+`ACCOUNT_NOT_FOUND`; one that exists but cannot be inspected, or is reached
+through a link, is an error, never an empty result.
+
+### The storage chain is checked from the filesystem root
+
+Before anything inside the account is listed, every ancestor of the store
+root (managed accounts) or of the standard directory (`default`), from the
+filesystem root down, then the store root, `accounts/` and the account
+directory, are each examined without following links. A symlink, or on
+Windows any reparse point, anywhere in that chain is refused. Nothing is
+canonicalized and there is **no trusted prefix and no platform exemption**:
+
+- On macOS `/var` is a symlink to `/private/var`, so a store configured as
+  `/var/...` is refused; configure the canonical `/private/var/...`
+  spelling instead. The default locations under the home directory
+  (`/Users/<name>/...`) involve no link.
+- A home directory, store or profile reached through a junction, symlink,
+  mapped folder or cloud placeholder is refused the same way.
 
 ### Limits worth knowing
 
@@ -434,7 +468,11 @@ exist when first looked up is `project_folder: "absent"`, not an error.
   different key from the long name. Pass the spelling the sessions were
   started from. A mapped drive letter is taken as written.
 - **Reparse points include cloud placeholders,** so a directory synchronized
-  as an on-demand placeholder is refused rather than followed.
+  as an on-demand placeholder is refused rather than followed — in the
+  queried path and in the storage chain alike.
+- **Linked storage is refused, not followed:** a store or standard directory
+  whose path passes through any link (see above) cannot be listed until it is
+  configured by its real spelling.
 - **Upstream drift:** the mapping follows Claude Code's documented storage
   convention, which is not a versioned interface. A future Claude Code
   change could make this listing diverge without notice.

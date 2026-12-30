@@ -275,6 +275,7 @@ fn evaluate(
 mod tests {
     use super::*;
     use crate::i18n::Lang;
+    use crate::test_scratch::Scratch;
     use std::path::PathBuf;
 
     fn i18n() -> I18n {
@@ -333,6 +334,7 @@ mod tests {
 
     // --- sessions --json ---------------------------------------------------
 
+    use crate::sessions::machine::EntryKind;
     use crate::sessions::machine::testing::{Fault, FaultFs};
     use std::collections::BTreeMap;
     use std::fs;
@@ -346,22 +348,16 @@ mod tests {
     /// synthetic standard-account directory, and a project directory whose
     /// sessions both accounts hold. Nothing here is the real home.
     struct World {
-        root: PathBuf,
+        root: Scratch,
         config: AppConfig,
         standard: PathBuf,
         project: PathBuf,
         key: String,
     }
 
-    fn scratch(tag: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("cc-sjson-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        let text = fs::canonicalize(&base)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+    /// A create-new scratch root, removed when dropped (crate::test_scratch).
+    fn scratch(tag: &str) -> Scratch {
+        Scratch::new(&format!("sjson-{tag}"))
     }
 
     fn transcript(dir: &Path, id: &str, secs: u64) {
@@ -489,7 +485,6 @@ mod tests {
         assert!(!text.contains("other"));
         assert!(!text.contains("switch"), "a config path leaked");
         assert!(!text.contains("SECRET"), "transcript content leaked");
-        let _ = fs::remove_dir_all(&w.root);
     }
 
     #[test]
@@ -509,7 +504,6 @@ mod tests {
             PathStyle::native(),
         );
         assert_eq!(code(none), "ACCOUNT_NOT_FOUND");
-        let _ = fs::remove_dir_all(&w.root);
     }
 
     #[test]
@@ -517,7 +511,7 @@ mod tests {
         let w = world("cwd");
         let omitted = eval(&w, &RealFs, None, "work").unwrap();
         assert_eq!(omitted["query_path"], w.project.to_str().unwrap());
-        let cwd = w.root.clone();
+        let cwd = w.root.to_path_buf();
         let relative = evaluate(
             &RealFs,
             &w.config,
@@ -529,7 +523,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(relative["project_key"], w.key.as_str());
-        let _ = fs::remove_dir_all(&w.root);
     }
 
     #[test]
@@ -550,7 +543,6 @@ mod tests {
             );
             assert_eq!(code(r), want);
         }
-        let _ = fs::remove_dir_all(&w.root);
     }
 
     #[test]
@@ -567,7 +559,6 @@ mod tests {
             code(eval(&w, &RealFs, Some(&w.project), "nobody")),
             "ACCOUNT_NOT_FOUND"
         );
-        let _ = fs::remove_dir_all(&w.root);
     }
 
     #[test]
@@ -598,7 +589,6 @@ mod tests {
         let f = r.err().unwrap();
         assert_eq!(f.code, "PROJECT_KEY_UNSUPPORTED");
         assert_eq!(f.details["reason"], "reparse_point_in_path");
-        let _ = fs::remove_dir_all(&w.root);
     }
 
     #[test]
@@ -627,7 +617,6 @@ mod tests {
                 "{raw} reached the filesystem"
             );
         }
-        let _ = fs::remove_dir_all(&w.root);
     }
 
     #[test]
@@ -660,7 +649,61 @@ mod tests {
             let text = machine::build_error(f.code, f.message, f.details).to_string();
             assert!(!text.contains(w.root.to_str().unwrap()), "{text}");
         }
-        let _ = fs::remove_dir_all(&w.root);
+    }
+
+    #[test]
+    fn json_redirected_storage_and_duplicates_are_typed_failures() {
+        let w = world("hardening");
+        // A query directory outside `w.root`, so a fault on `w.root` hits only
+        // the storage chain, not the queried path's own ancestors.
+        let elsewhere = scratch("hardening-query");
+        let key_dir = w.config.account_path("work").join("projects").join(&w.key);
+        let id = format!("{ID_A}.jsonl");
+        let cases = vec![
+            // A link above the managed store root (`w.root` holds `switch/`).
+            (
+                "work",
+                w.root.to_path_buf(),
+                Fault::MetaAs(EntryKind::Link),
+                "CONFIG_STORE_UNREADABLE",
+                json!({ "stage": "store_ancestor", "reason": "reparse_point" }),
+            ),
+            // The same link above the injected standard directory.
+            (
+                "default",
+                w.root.to_path_buf(),
+                Fault::MetaAs(EntryKind::Link),
+                "ENUMERATION_INCOMPLETE",
+                json!({ "stage": "account_ancestor", "reason": "reparse_point" }),
+            ),
+            (
+                "work",
+                w.root.to_path_buf(),
+                Fault::Meta(io::ErrorKind::PermissionDenied),
+                "CONFIG_STORE_UNREADABLE",
+                json!({ "stage": "store_ancestor", "reason": "unreadable" }),
+            ),
+            (
+                "work",
+                key_dir.clone(),
+                Fault::List(vec![id.clone().into(), id.clone().into()]),
+                "ENUMERATION_INCOMPLETE",
+                json!({ "stage": "entry", "reason": "duplicate_session_id" }),
+            ),
+        ];
+        for (account, at, fault, code, details) in cases {
+            let query = if code == "ENUMERATION_INCOMPLETE" && account == "work" {
+                w.project.clone()
+            } else {
+                elsewhere.to_path_buf()
+            };
+            let fs = FaultFs::with(vec![(at, fault)]);
+            let f = eval(&w, &fs, Some(&query), account).err().unwrap();
+            assert_eq!((f.code, &f.details), (code, &details), "{account}");
+            let doc = machine::build_error(f.code, f.message, f.details);
+            assert!(doc.get("sessions").is_none(), "no partial result");
+            assert!(!doc.to_string().contains(w.root.to_str().unwrap()));
+        }
     }
 
     #[test]
@@ -674,7 +717,6 @@ mod tests {
         let f = eval(&w, &fs, Some(&w.project), "work").err().unwrap();
         assert_eq!(f.code, "PROJECT_KEY_AMBIGUOUS");
         assert_eq!(f.details, json!({ "matching_folders": 2 }));
-        let _ = fs::remove_dir_all(&w.root);
     }
 
     #[test]
@@ -703,7 +745,6 @@ mod tests {
         );
         assert_eq!(code(r), "ACCOUNT_NOT_FOUND");
         assert!(!config.base_dir.exists());
-        let _ = fs::remove_dir_all(&w.root);
     }
 
     #[test]
@@ -717,7 +758,6 @@ mod tests {
         assert_eq!(doc["sessions"][0]["session_id"], ID_A);
         assert!(!fs.touched_any_under(&w.config.account_path("other")));
         assert!(!fs.touched_any_under(&w.standard));
-        let _ = fs::remove_dir_all(&w.root);
     }
 
     #[test]
@@ -728,7 +768,6 @@ mod tests {
         assert_eq!(doc["project_folder"], "absent");
         assert_eq!(doc["ignored_entries"], 0);
         assert_eq!(doc["sessions"], json!([]));
-        let _ = fs::remove_dir_all(&w.root);
     }
 
     #[test]
