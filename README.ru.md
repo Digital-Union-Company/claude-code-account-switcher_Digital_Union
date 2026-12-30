@@ -83,6 +83,7 @@ claude-acc link work
 | `claude-acc status [--json] [--path <dir>]` | Показать активный аккаунт |
 | `claude-acc usage [--json]` | Показать использование лимитов 5ч / 7д по всем аккаунтам |
 | `claude-acc sessions [--all]` | Список сессий Claude Code по всем аккаунтам (по умолчанию — для текущей директории) |
+| `claude-acc sessions --json --account <name> [--path <dir>]` | Только для программ: сессии одного аккаунта для одной директории, только метаданные; см. [Машинный API](docs/ru/machine-api.md#claude-acc-sessions---json---account-account---path-dir) |
 | `claude-acc session copy <id\|имя> --to <имя>` | Скопировать сессию в другой аккаунт, чтобы `claude --resume` её увидел |
 | `claude-acc resume-hook [on\|off]` | Показать/задать, действует ли та же проверка для голого `claude --resume <id>` |
 | `claude-acc desktop add\|list\|run\|remove [<имя>]` | Профили Claude Desktop — отдельные профили приложения, работают одновременно |
@@ -169,7 +170,7 @@ README — это обзор. У каждой темы своя страница
 | Показать активный аккаунт в статус-панели Claude Code | [Статус-панель](docs/ru/statusline.md) |
 | Запустить облачную работу или перенести облачную сессию в терминал под выбранным аккаунтом | [Облачные сессии и teleport](docs/ru/cloud.md) |
 | Сравнить с cswap, aisw и рецептом на direnv | [Сравнение с другими инструментами](docs/ru/comparison.md) |
-| Писать скрипты или GUI против `list`/`doctor`/`status`/`links`/`usage --json` | [Машинный API](docs/ru/machine-api.md) |
+| Писать скрипты или GUI против `list`/`doctor`/`status`/`links`/`usage`/`sessions --json` | [Машинный API](docs/ru/machine-api.md) |
 
 ## Язык
 
