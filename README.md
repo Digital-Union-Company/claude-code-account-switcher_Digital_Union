@@ -83,6 +83,7 @@ claude-acc link work
 | `claude-acc status [--json] [--path <dir>]` | Show active account |
 | `claude-acc usage [--json]` | Show 5h / 7d rate-limit usage for every account |
 | `claude-acc sessions [--all]` | List Claude Code sessions across accounts (current directory by default) |
+| `claude-acc sessions --json --account <name> [--path <dir>]` | Machine-only: one account's sessions for one directory, metadata only; see [Machine API](docs/machine-api.md#claude-acc-sessions---json---account-account---path-dir) |
 | `claude-acc session copy <id\|name> --to <name>` | Copy a session into another account so `claude --resume` can see it |
 | `claude-acc resume-hook [on\|off]` | Show/set whether plain `claude --resume <id>` gets the same check |
 | `claude-acc desktop add\|list\|run\|remove [<name>]` | Claude Desktop profiles — separate app profiles that run side by side |
@@ -169,7 +170,7 @@ The README is the overview. Each topic has its own page:
 | Show the active account in Claude Code's status bar | [Status line](docs/statusline.md) |
 | Start cloud work or bring a cloud session into the terminal under a selected account | [Cloud sessions and teleport](docs/cloud.md) |
 | See how this compares to cswap, aisw and the direnv recipe | [Comparison with other tools](docs/comparison.md) |
-| Script or build a GUI against `list`/`doctor`/`status`/`links`/`usage --json` | [Machine API](docs/machine-api.md) |
+| Script or build a GUI against `list`/`doctor`/`status`/`links`/`usage`/`sessions --json` | [Machine API](docs/machine-api.md) |
 
 ## Language
 

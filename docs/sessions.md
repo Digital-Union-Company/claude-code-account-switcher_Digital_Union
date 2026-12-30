@@ -132,3 +132,13 @@ The wrapper is careful about staying out of the way:
 On Windows, `claude-acc install` installs a native `~/.claude-switch/bin/claude.exe` shim, so the same check applies to plain `claude --resume <id>`. The shim resolves the target account from cwd first and ignores stale inherited `CLAUDE_CONFIG_DIR`. It only runs the preflight when both stdin and stdout are terminals; scripts, pipes and CI pass straight through. A bare `claude --resume` remains Claude's own picker.
 
 `claude-acc update` refreshes the wrapper for you; `claude-acc install` does too, if you ever need to force it.
+
+### For programs: `sessions --json`
+
+A GUI or script uses the machine form instead of parsing the table above:
+
+```
+claude-acc sessions --json --account <name> [--path <dir>]
+```
+
+It lists **one** account's sessions for **one** directory's storage key, from file metadata only — id, modification time and size — and writes nothing. A listed session is one stored under that directory's key: distinct directories can share a key, so it is not proof the session belongs to that project. The contract, its supported paths and its errors are in [Machine API](machine-api.md#claude-acc-sessions---json---account-account---path-dir).

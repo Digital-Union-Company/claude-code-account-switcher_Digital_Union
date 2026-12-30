@@ -44,8 +44,8 @@ Register-ArgumentCompleter -CommandName claude-acc -ScriptBlock {
         $candidates = & $accountsWithDefault
     } elseif ($prev -eq '--version') {
         $candidates = @()
-    } elseif ($prev -eq '--path' -and $cmd -eq 'status') {
-        # Directory completion for `status --path <TAB>`. Get-ChildItem
+    } elseif ($prev -eq '--path' -and $cmd -in 'status','sessions') {
+        # Directory completion for `status --path <TAB>` / `sessions --path <TAB>`. Get-ChildItem
         # -Directory works unchanged on both Windows PowerShell 5.1 and
         # PowerShell 7+, so no version-specific API is needed here.
         $base = Split-Path $wordToComplete -Parent -ErrorAction SilentlyContinue
@@ -54,6 +54,9 @@ Register-ArgumentCompleter -CommandName claude-acc -ScriptBlock {
             ForEach-Object { if ($base) { Join-Path $base $_.Name } else { $_.Name } }
     } elseif ($prev -eq '--account' -and $cmd -eq 'account-action') {
         $candidates = (& '__CLAUDE_ACC_BIN__' completions accounts) -split "`n"
+    } elseif ($prev -eq '--account' -and $cmd -eq 'sessions') {
+        # `sessions --account` takes a managed account, or `default`.
+        $candidates = & $accountsWithDefault
     } elseif ($prev -eq '--action' -and $cmd -eq 'account-action') {
         $candidates = @('create','reauth')
     } elseif ($prev -eq '--result-file' -and $cmd -eq 'account-action') {
@@ -70,7 +73,7 @@ Register-ArgumentCompleter -CommandName claude-acc -ScriptBlock {
             'import'     { $candidates = @('--move') }
             'account-action' { $candidates = @('--json','--probe','--action','--account','--result-file','--seed') }
             'statusline' { $candidates = @('--install') }
-            'sessions'   { $candidates = @('--all') }
+            'sessions'   { $candidates = @('--all','--json','--account','--path') }
             'list'       { $candidates = @('--json') }
             'links'      { $candidates = @('--json') }
             'status'     { $candidates = @('--json','--path') }

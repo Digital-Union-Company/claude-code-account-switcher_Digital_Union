@@ -100,13 +100,18 @@ _claude_acc_completion() {
             return
             ;;
         --path)
-            # `status --path` takes a directory; only offered for `status`.
-            [[ "$cmd" == status ]] && _files -/
+            # `status --path` and `sessions --path` take a directory.
+            [[ "$cmd" == status || "$cmd" == sessions ]] && _files -/
             return
             ;;
         --account)
-            # `account-action --account` takes an existing/new managed account.
-            [[ "$cmd" == account-action ]] && _claude_acc_accounts
+            # `account-action --account` takes an existing/new managed account;
+            # `sessions --account` takes one, or `default`.
+            if [[ "$cmd" == account-action ]]; then
+                _claude_acc_accounts
+            elif [[ "$cmd" == sessions ]]; then
+                _claude_acc_accounts with-default
+            fi
             return
             ;;
         --action)
@@ -131,7 +136,7 @@ _claude_acc_completion() {
             import) flags=('--move:Move the directory instead of copying it') ;;
             account-action) flags=('--json:Machine mode (required)' '--probe:Report contract version and capabilities' '--action:create or reauth' '--account:Target managed account' '--result-file:Where to write the outcome document' '--seed:Seed a new account from ~/.claude/') ;;
             statusline) flags=('--install:Write the statusLine config into settings.json') ;;
-            sessions) flags=('--all:Every project, not just this directory') ;;
+            sessions) flags=('--all:Every project, not just this directory' '--json:Machine listing for one account (requires --account)' '--account:The one account to list (requires --json)' '--path:Directory to list instead of the current one (requires --json)') ;;
             list) flags=('--json:Output as JSON') ;;
             links) flags=('--json:Output as JSON') ;;
             status) flags=('--json:Output as JSON' '--path:Directory to resolve instead of the current one (requires --json)') ;;

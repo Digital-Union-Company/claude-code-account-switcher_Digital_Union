@@ -2,13 +2,29 @@
 
 [← README](../README.md) · [Русский](ru/machine-api.md)
 
-Six commands have a `--json` mode meant for a script or another program to
-parse, not a human to read. Five are read-only — `list`, `doctor`, `status`,
-`links`, `usage` — and one is the single mutation the machine API exposes,
-`link --json`, which conditionally writes one directory→account routing link.
+Eight commands have a `--json` mode meant for a script or another program to
+parse, not a human to read:
+
+- six are read-only queries — `list`, `doctor`, `status`, `links`, `usage`,
+  `sessions`;
+- `link --json` is the single routing mutation: it conditionally writes one
+  directory→account routing link;
+- `account-action --json` is the separately specified authentication
+  lifecycle contract — create or reauthenticate a managed account. It hosts
+  an interactive login in the caller's terminal and returns its outcome
+  through a result file, so it has its own channel rules, described in its
+  section below.
+
 This is the contract a tool like a GUI front-end builds against.
 
 ## The rules every `--json` command follows
+
+These rules bind the six read-only commands and `link --json` as written.
+`account-action --json` follows the envelope, `schema_version`, `error.code`
+and no-secret rules, but not the stdout rule: an action run leaves the
+terminal to the hosted login and writes its one document to `--result-file`;
+only `--probe` and the invocation-shape and result-channel errors are
+written to stdout. Its section is authoritative for those details.
 
 - **Exactly one JSON document on stdout, nothing else.** No update-available
   hint, no progress line, no decorative text. A consumer that sees anything
@@ -35,7 +51,14 @@ This is the contract a tool like a GUI front-end builds against.
 - **No field anywhere carries a secret** — not a token, not a hash, not a
   credential-file path's contents.
 - Paths are absolute. Supported platforms use their native separator
-  (`\` on Windows, `/` elsewhere); nothing is rewritten for display.
+  (`\` on Windows, `/` elsewhere); nothing is rewritten for display, and a
+  reported path is never canonicalized — no link is resolved and the
+  filesystem's own spelling of the directory is not looked up. A path
+  derived from a `--path` argument follows the lexical rules its command
+  documents: `sessions --json` reports `query_path` with a relative
+  `--path` resolved against the current directory, `/` converted to `\` on
+  Windows and trailing separators trimmed (a root is kept) — adjustments of
+  the string, not filesystem lookups.
 - **Path equivalence is platform-dependent, and only Windows's is
   case/slash-insensitive.** On Windows, claude-acc treats case and `/`
   vs `\` as equivalent when comparing stored links (`src/path_identity.rs`).
@@ -277,6 +300,274 @@ $ claude-acc usage --json
   way.
 - Same account visibility as `list --json`: the standard account appears
   only once it has actually been used.
+
+## `claude-acc sessions --json --account <ACCOUNT> [--path <dir>]`
+
+The sessions **one account** stores under **one directory's storage key** —
+metadata only. This is the machine form of `claude-acc sessions`; the human
+listing (`sessions`, `sessions --all`) is unchanged.
+
+```bash
+$ claude-acc sessions --json --account work --path 'C:\work\project-a'
+{
+  "schema_version": 1,
+  "ok": true,
+  "query_path": "C:\\work\\project-a",
+  "account": "work",
+  "project_key": "C--work-project-a",
+  "association": "storage_key",
+  "project_folder": "found",
+  "ignored_entries": 0,
+  "sessions": [
+    {
+      "session_id": "0266a566-0336-4055-8f05-c553d368528e",
+      "last_modified": "2026-12-26T09:14:03Z",
+      "size_bytes": 61440
+    }
+  ]
+}
+```
+
+- `--account` is **required** with `--json`: a managed account, or `default`
+  for the standard `~/.claude`. Exactly that account is read — there is no
+  all-account machine listing and never a fallback to another account. An
+  inherited `CLAUDE_CONFIG_DIR` is not consulted.
+- `--account` and `--path` require `--json`; `--all` cannot be combined with
+  any of them. Without `--path` the current directory is listed. A relative
+  `--path` is resolved against the current directory, but a `.` or `..`
+  component is never normalized away: `--path .`, `--path ..` and an
+  embedded one such as `a/./b` or `a/../b` are refused with
+  `PROJECT_KEY_UNSUPPORTED`, `details.reason: "relative_component"`. To
+  mean the current directory, omit `--path`:
+  ```bash
+  claude-acc sessions --json --account work                    # the current directory
+  claude-acc sessions --json --account work --path project-a   # <current directory>/project-a
+  ```
+- A wrong flag combination is a clap usage error like any other: exit code
+  `2`, a message on stderr, and **no** JSON document. A consumer builds the
+  argv itself and never produces one.
+
+### What a listed session means — and what it does not
+
+Claude Code stores a project's transcripts in a folder named after its
+working directory with every non-alphanumeric character replaced by `-`.
+That mapping is lossy: `C:\a-b`, `C:\a_b`, `C:\a b` and `C:\a\b` all map to
+`C--a-b`, and nothing in the storage metadata can tell which directory a
+transcript came from. `"association": "storage_key"` says exactly that: these
+are the sessions stored under this path's key.
+
+A listed session is therefore **not** evidence of project ownership, of the
+account or the user/organization it was started under, of whether it is
+running, of whether it can be resumed, or of its permission mode. A consumer
+must not treat a listed id as proof that a later `--resume` will reopen it in
+a particular project or under a particular identity. (Independently of this
+command, `resume-hook` may still offer to copy a session in from another
+account even when the id exists locally; this command does not change it.)
+
+**A consumer never computes a storage key itself.** `project_key` is
+reported for diagnostics; the mapping is claude-acc's to apply.
+
+### Fields
+
+| Field | Meaning |
+|---|---|
+| `query_path` | The absolute directory the key was derived from: native separators, trailing separators trimmed (a root is kept). Never canonicalized |
+| `account` | The account requested, verbatim |
+| `project_key` | The storage key derived from `query_path` |
+| `association` | Always `"storage_key"` — see above |
+| `project_folder` | `"found"`: the key's folder exists. `"absent"`: the account has no `projects/` directory or no folder for this key — an ordinary empty result, `sessions: []`, `ignored_entries: 0` |
+| `ignored_entries` | Entries in the key's folder that are not sessions: subagent sidecar directories, `.part` staging files, anything not named as a session. Counted, never read or entered |
+| `sessions[].session_id` | A canonical lower-case UUID, taken from the file name `<uuid>.jsonl` |
+| `sessions[].last_modified` | The transcript's modification time, RFC 3339 UTC to the second. Never `null` |
+| `sessions[].size_bytes` | The transcript's size |
+
+Sessions are ordered by `last_modified` (as emitted, to the second) newest
+first, then by `session_id`. Only regular files with an exact
+`<lower-case-uuid>.jsonl` name are sessions; there are no duplicate rows —
+a directory listing that names the same id twice is refused
+(`ENUMERATION_INCOMPLETE`, `duplicate_session_id`), never reconciled by
+picking one.
+Nothing describes a title, prompt, summary or content, another account, a
+config-directory path, liveness or ownership.
+
+### One account, metadata only, nothing written
+
+- **What is touched:** the requested account's directory chain, its
+  `projects/` directory, the one folder matching the key, and the eligible
+  entries in it — each through a stat that does not follow links, plus the
+  directory listings of `projects/` and that folder. (On Windows such a stat
+  opens a handle with no read access; no content is read through it.) No
+  other account's directory is listed or examined.
+- **No network request of its own.** The enumeration makes no HTTP or API
+  call and runs no update check: it is filesystem metadata only. Where the
+  directories themselves live on network-backed storage — a mapped drive,
+  a network-mounted home, a `CLAUDE_SWITCH_HOME` on a share — the
+  operating system's filesystem calls reach that storage as they would for
+  any program; only a lexical UNC *query path* is refused before anything
+  touches it.
+- **What is never read:** transcript contents, `.claude.json`, credentials,
+  tokens, and the live-session registry `sessions/<pid>.json`.
+- **Nothing is written.** This command does not initialize claude-acc: an
+  absent store is reported (`ACCOUNT_NOT_FOUND`) and stays absent; no config,
+  links file, lock or cache is created, and a legacy `repos` file is not
+  migrated.
+
+### Supported paths
+
+Supported: an absolute drive path (`C:\work\x`) on Windows, an absolute path
+elsewhere, or a relative one with no `.` or `..` component, resolved
+against the current directory;
+characters in Unicode's Basic Multilingual Plane, diacritics included.
+Matching the key's folder is ASCII case-insensitive on Windows (as NTFS
+treats it) and exact elsewhere.
+
+**The key comes from the spelling, not from the directory.** It is derived
+from the lexical spelling of `query_path`; nothing asks the filesystem how
+it spells the directory. On a filesystem that resolves paths
+case-insensitively or normalization-insensitively — common macOS
+configurations among them — two spellings of one directory can derive
+different keys: `/Users/alice/Work` and `/Users/alice/work`, or a name
+written in composed and in decomposed Unicode. Not every difference does
+(every character other than an ASCII letter or digit becomes `-`, so two
+case variants of a non-ASCII letter derive the same key). A spelling other
+than the one the sessions were started from can therefore give
+`project_folder: "absent"`, or match a different existing key; and,
+separately, different directories can collide onto one key (see above).
+
+Pass the project path in its original spelling, the one the sessions were
+started from, with no case folding, Unicode normalization,
+canonicalization or link resolution applied, and never compute or adjust
+the key yourself. A match stays a storage-key association only — not
+project ownership, account identity, liveness or resume eligibility.
+
+Everything else is refused with `PROJECT_KEY_UNSUPPORTED` — never mapped to
+an empty list — and `details.reason` says why:
+
+| `reason` | Refused because |
+|---|---|
+| `key_too_long` | The key would exceed 200 UTF-16 code units. Upstream then truncates and appends a hash of the full path, and that hash is not documented |
+| `non_bmp_character` | A character outside the Basic Multilingual Plane, whose mapping upstream is not established |
+| `invalid_unicode` | The path is not valid Unicode |
+| `verbatim_path` | A `\\?\`, `\\.\` or `\??\` verbatim or device path |
+| `unc_path` | A UNC path (`\\server\share\...`) — refused lexically, before any filesystem access to the query path |
+| `ambiguous_path` | A spelling that depends on more than the string or that Windows would rewrite: drive-relative (`C:x`), rooted on the current drive (`\x`), a doubled separator, a component ending in `.` or space, a stream (`a:b`), wildcard or control character, a DOS device name (`NUL`, `COM1`, ..., and the superscript `COM¹`–`COM³`, `LPT¹`–`LPT³` that Windows also reserves, with or without an extension), or a leading `//` on POSIX |
+| `relative_component` | A `.` or `..` component — checked before anything could normalize it away |
+| `reparse_point_in_path` | The directory or one of its ancestors is a symlink, or on Windows any reparse point (junction, mount point, cloud-file placeholder) |
+
+### Errors
+
+Every error is the standard envelope, exit code `1`, and never comes with a
+partial `sessions` array. `message` is fixed text: no path and no
+operating-system error text appear in it or in `details`.
+
+| `error.code` | `details` | When |
+|---|---|---|
+| `ACCOUNT_INVALID` | `{}` | The account name is not a valid account name |
+| `ACCOUNT_NOT_FOUND` | `{}` | No such account, an absent store, or (for `default`) no standard `~/.claude` directory |
+| `PATH_NOT_FOUND` | `{}` | The directory, or the current directory, does not exist |
+| `PATH_NOT_DIRECTORY` | `{}` | It exists but is not a directory |
+| `PATH_UNREADABLE` | `{}` | It, or an ancestor, could not be inspected — kept apart from `PATH_NOT_FOUND` so an access failure never reads as absence |
+| `PROJECT_KEY_UNSUPPORTED` | `{ "reason": ... }` | Outside the supported subset (table above) |
+| `PROJECT_KEY_AMBIGUOUS` | `{ "matching_folders": n }` | More than one folder in `projects/` matches the key (on Windows, case variants in a case-sensitive directory). Only the count is reported |
+| `CONFIG_STORE_UNREADABLE` | `{ "stage", "reason" }` | claude-acc's own store root, one of its ancestors, or `accounts/` could not be inspected or is not a plain directory (`stage`: `store_ancestor`, `store_root`, `accounts_dir`) |
+| `ENUMERATION_INCOMPLETE` | `{ "stage", "reason" }` | The account's session storage could not be enumerated completely |
+
+`ENUMERATION_INCOMPLETE` stages: `account_ancestor` (for `default`, an
+ancestor of the standard directory), `account_dir`, `projects_dir`,
+`project_dir`, `entry`. Reasons (shared with `CONFIG_STORE_UNREADABLE`):
+
+- `unreadable` — it could not be inspected;
+- `reparse_point` — a symlink or reparse point where a plain directory or
+  transcript was expected; never followed, so it cannot lead into another
+  account or anywhere else;
+- `not_directory`;
+- `vanished` — an entry seen in a listing was gone when examined;
+- `ambiguous_path` — the configured storage location itself (the store root
+  from `CLAUDE_SWITCH_HOME`, or the standard directory) is not absolute or
+  contains a `.` or `..` component (stages `store_root`, `account_dir`);
+- `invalid_timestamp` — a transcript's modification time is unreadable or
+  outside what RFC 3339 can express;
+- `duplicate_session_id` — the listing named one eligible id more than once
+  (stage `entry`).
+
+A key folder that does not exist when first looked up is
+`project_folder: "absent"`, not an error. A storage location that does not
+exist — the store, any of its ancestors, or the account — is
+`ACCOUNT_NOT_FOUND`; one that exists but cannot be inspected, or is reached
+through a link, is an error, never an empty result.
+
+### The storage chain is checked from the filesystem root
+
+Before anything inside the account is listed, every ancestor of the store
+root (managed accounts) or of the standard directory (`default`), from the
+filesystem root down, then the store root, `accounts/` and the account
+directory, are each examined without following links. A symlink, or on
+Windows any reparse point, anywhere in that chain is refused. Nothing is
+canonicalized and there is **no trusted prefix and no platform exemption**:
+
+- On macOS `/var` is a symlink to `/private/var`, so a store configured as
+  `/var/...` is refused; configure the canonical `/private/var/...`
+  spelling instead. The default locations under the home directory
+  (`/Users/<name>/...`) involve no link.
+- A home directory, store or profile reached through a junction, symlink,
+  mapped folder or cloud placeholder is refused the same way.
+
+### Limits worth knowing
+
+- **Collisions are undetectable**, as described above.
+- **Spelling, not the directory itself:** case or Unicode-normalization variants of one
+  path can derive different keys on macOS and other filesystems that treat
+  them as one directory — see "Supported paths".
+- **Incomplete by design in some setups:** a custom
+  `CLAUDE_CODE_PROJECT_DIR_NAME` stores sessions under a name this command
+  cannot know; `cleanupPeriodDays` retention removes old transcripts; and
+  `CLAUDE_CODE_SKIP_PROMPT_HISTORY` suppresses them.
+- **Moved directories:** sessions stay under the old path's key.
+- **Worktrees:** each worktree is its own directory with its own key; they
+  are not merged.
+- **Short-name aliases:** a Windows 8.3 spelling (`C:\PROGRA~1\...`) gives a
+  different key from the long name. Pass the spelling the sessions were
+  started from. A mapped drive letter is taken as written.
+- **Reparse points include cloud placeholders,** so a directory synchronized
+  as an on-demand placeholder is refused rather than followed — in the
+  queried path and in the storage chain alike.
+- **Linked storage is refused, not followed:** a store or standard directory
+  whose path passes through any link (see above) cannot be listed until it is
+  configured by its real spelling.
+- **Upstream drift:** the mapping follows Claude Code's documented storage
+  convention, which is not a versioned interface. A future Claude Code
+  change could make this listing diverge without notice.
+- **Not a snapshot:** each step refuses to follow a link and refuses to
+  guess, but the filesystem can change between one step and the next. The
+  result is a best-effort reading, not an atomic snapshot or a race-proof
+  containment guarantee.
+
+### Detecting a provider that supports it
+
+`sessions --json` is newer than v0.24.0: releases up to and including
+v0.24.0 do not have it (their `sessions` accepts only `--all`). The first
+release that does is the one cut from the change that added it, and its
+changelog names it; this document does not predict its number. A
+consumer:
+
+- checks the provider version (`claude-acc --version`) against that
+  release floor once it is established, **and** validates `schema_version`
+  (`1`) on every document, refusing a lower or a higher one (see
+  "Versioning");
+- does not take a version string alone as proof: a development build can
+  report the same version as an earlier release that lacks the command;
+- reads exit code `2` with no JSON document as a usage error — a provider
+  without this command, or an argument it built wrong — never as an empty
+  session list;
+- fails closed on anything it cannot read as one valid document: no
+  output, malformed JSON, an unsupported `schema_version` or a missing
+  field;
+- never falls back to parsing the human `sessions` output, and never reads
+  the provider's storage or transcript files itself.
+
+There is no separate capability probe for this command. These are
+requirements on the claude-acc provider only — separate from any Claude
+Code version requirement and from any particular consumer's integration.
 
 ## `claude-acc link --json --path <DIR> --account <ACCOUNT>`
 
@@ -717,8 +1008,8 @@ action **already ran** and may have changed account state, so it is an
 > unimplemented.** It is a documentation-only design, written from read-only
 > source inspection and isolated measurement. No command named
 > `account-lifecycle` ships in any release, `--probe` will not answer it, and a
-> consumer must not build against it. The intro's "six commands" count is
-> unchanged, deliberately.
+> consumer must not build against it. The intro's command count does not
+> include it, deliberately.
 >
 > **Why blocked:** the prerequisite this contract depends on — establishing that
 > a specific managed account has no live Claude Code session — **cannot be
