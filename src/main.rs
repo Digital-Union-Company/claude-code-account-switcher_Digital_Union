@@ -217,10 +217,25 @@ enum Commands {
     /// Shows the current directory's sessions by default. A session lives in
     /// the account it was created under, so the same id can exist as separate
     /// copies in several accounts — the newest copy of each is flagged.
+    ///
+    /// `--json --account <name>` is the machine form instead: one account,
+    /// one directory's storage key, metadata only (see docs/machine-api.md).
     Sessions {
         /// List sessions from every project, not just the current directory
-        #[arg(long)]
+        // Conflicting with all three, not just --json: clap forgives a
+        // missing `requires` target that conflicts with a present argument,
+        // so `--all --account x` would otherwise parse.
+        #[arg(long, conflicts_with_all = ["json", "account", "path"])]
         all: bool,
+        /// Machine-readable listing for exactly one account (requires --account)
+        #[arg(long, requires = "account")]
+        json: bool,
+        /// The one account to list, or "default" for ~/.claude (requires --json)
+        #[arg(long, requires = "json")]
+        account: Option<String>,
+        /// Directory to list instead of the current one (requires --json)
+        #[arg(long, requires = "json")]
+        path: Option<std::ffi::OsString>,
     },
     /// Work with a single session transcript
     Session {
@@ -403,11 +418,11 @@ enum SessionCommands {
 }
 
 /// Whether `command` is a `--json` machine-mode invocation of a machine-API
-/// command (docs/machine-api.md) — the five read-only ones and the one
-/// mutation verb (`link --json`). Centralized here so the
-/// stdout-is-exactly-one-JSON-document invariant has exactly one place that
-/// decides it, rather than a per-command "remember not to print the hint"
-/// rule that could quietly stop covering a new command.
+/// command (docs/machine-api.md) — the six read-only ones (`sessions --json`
+/// included), the one mutation verb (`link --json`) and `account-action`.
+/// Centralized here so the stdout-is-exactly-one-JSON-document invariant has
+/// exactly one place that decides it, rather than a per-command "remember not
+/// to print the hint" rule that could quietly stop covering a new command.
 fn is_machine_mode(command: &Option<Commands>) -> bool {
     matches!(
         command,
@@ -418,6 +433,26 @@ fn is_machine_mode(command: &Option<Commands>) -> bool {
             | Some(Commands::Doctor { json: true })
             | Some(Commands::Link { json: true, .. })
             | Some(Commands::AccountAction { json: true, .. })
+            | Some(Commands::Sessions { json: true, .. })
+    )
+}
+
+/// Whether `command` must run without `config.init()`. Initializing creates
+/// the store, the config and links baseline, and can run the legacy
+/// `repos`→`links` migration — every one a persistent write.
+///
+/// - `link --json` must not manufacture routing state as a side effect of a
+///   dry-run; it refuses a missing store with `NOT_INITIALIZED` itself.
+/// - `account-action` (F4): `--probe` must touch nothing, and a refused
+///   create/reauth must not create routing state either.
+/// - `sessions --json` is strictly read-only: it reports an absent store as
+///   `ACCOUNT_NOT_FOUND` and creates nothing.
+fn skips_init(command: &Option<Commands>) -> bool {
+    matches!(
+        command,
+        Some(Commands::Link { json: true, .. })
+            | Some(Commands::AccountAction { .. })
+            | Some(Commands::Sessions { json: true, .. })
     )
 }
 
@@ -469,20 +504,10 @@ fn main() {
     let cli = Cli::parse();
     let config = AppConfig::new();
     let machine_mode = is_machine_mode(&cli.command);
-    // The machine mutation (`link --json`) deliberately does NOT initialize:
-    // creating the config/links baseline or running the legacy migration is a
-    // routing-state write, and a dry-run must never manufacture one as a side
-    // effect. Its own handler refuses a missing store with a structured
-    // `NOT_INITIALIZED` instead (docs/machine-api.md). Every other command,
-    // including the read-only `--json` ones, still initializes as before.
-    // `account-action` never initializes either (F4): capability discovery
-    // (`--probe`) must touch nothing, and a create/reauth must not let an
-    // invalid or refused request manufacture routing state as a side effect —
-    // it requires an already-initialized store and refuses an absent one with a
-    // structured `NOT_INITIALIZED` (docs/machine-api.md).
-    let skip_init = matches!(cli.command, Some(Commands::Link { json: true, .. }))
-        || matches!(cli.command, Some(Commands::AccountAction { .. }));
-    if !skip_init {
+    // See `skips_init`: `link --json`, `account-action` and `sessions --json`
+    // never initialize. Every other command, including the other read-only
+    // `--json` ones, still initializes as before.
+    if !skips_init(&cli.command) {
         match config.init() {
             Ok(()) => {}
             // A `--json` invocation must still produce its one structured JSON
@@ -603,7 +628,22 @@ fn main() {
         Some(Commands::Teleport { name, session_id }) => {
             std::process::exit(commands::teleport::run(&config, &i18n, &name, &session_id))
         }
-        Some(Commands::Sessions { all }) => {
+        Some(Commands::Sessions {
+            json: true,
+            account: Some(account),
+            path,
+            ..
+        }) => std::process::exit(commands::sessions::run_json(
+            &config,
+            path.as_deref(),
+            &account,
+        )),
+        Some(Commands::Sessions {
+            json: true,
+            account: None,
+            ..
+        }) => unreachable!("clap requires --account with --json"),
+        Some(Commands::Sessions { all, .. }) => {
             std::process::exit(commands::sessions::run(&config, &i18n, all))
         }
         Some(Commands::Session { action }) => match action {
@@ -773,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn machine_mode_covers_exactly_the_five_json_commands() {
+    fn machine_mode_covers_exactly_the_json_commands() {
         assert!(is_machine_mode(&Some(Commands::List { json: true })));
         assert!(is_machine_mode(&Some(Commands::Links { json: true })));
         assert!(is_machine_mode(&Some(Commands::Status {
@@ -833,6 +873,131 @@ mod tests {
         assert!(!should_show_update_hint(&Some(Commands::Usage {
             json: true
         })));
+    }
+
+    fn sessions(all: bool, json: bool, account: Option<&str>) -> Option<Commands> {
+        Some(Commands::Sessions {
+            all,
+            json,
+            account: account.map(String::from),
+            path: None,
+        })
+    }
+
+    #[test]
+    fn sessions_json_is_machine_mode_and_skips_init() {
+        assert!(is_machine_mode(&sessions(false, true, Some("work"))));
+        assert!(!should_show_update_hint(&sessions(
+            false,
+            true,
+            Some("work")
+        )));
+        assert!(skips_init(&sessions(false, true, Some("work"))));
+    }
+
+    #[test]
+    fn human_sessions_is_unchanged_ordinary_mode() {
+        // Regression: the human listing still initializes and keeps its hint.
+        for cmd in [sessions(false, false, None), sessions(true, false, None)] {
+            assert!(!is_machine_mode(&cmd));
+            assert!(should_show_update_hint(&cmd));
+            assert!(!skips_init(&cmd));
+        }
+    }
+
+    #[test]
+    fn skips_init_still_covers_exactly_the_earlier_commands_plus_sessions_json() {
+        assert!(skips_init(&Some(Commands::Link {
+            json: true,
+            name: None,
+            path: None,
+            account: None,
+            dry_run: true,
+            expect_state: None,
+        })));
+        assert!(!skips_init(&Some(Commands::Status {
+            json: true,
+            path: None
+        })));
+        assert!(!skips_init(&Some(Commands::List { json: true })));
+        assert!(!skips_init(&None));
+    }
+
+    #[test]
+    fn sessions_flag_combinations() {
+        let ok = |argv: &[&str]| Cli::try_parse_from(argv).is_ok();
+        assert!(ok(&["claude-acc", "sessions"]));
+        assert!(ok(&["claude-acc", "sessions", "--all"]));
+        assert!(ok(&[
+            "claude-acc",
+            "sessions",
+            "--json",
+            "--account",
+            "work"
+        ]));
+        assert!(ok(&[
+            "claude-acc",
+            "sessions",
+            "--json",
+            "--account",
+            "default"
+        ]));
+        assert!(ok(&[
+            "claude-acc",
+            "sessions",
+            "--json",
+            "--account",
+            "work",
+            "--path",
+            "C:\\work"
+        ]));
+        // --json needs --account; --account and --path need --json; --all
+        // cannot be combined with --json.
+        assert!(!ok(&["claude-acc", "sessions", "--json"]));
+        assert!(!ok(&["claude-acc", "sessions", "--json", "--path", "x"]));
+        assert!(!ok(&["claude-acc", "sessions", "--account", "work"]));
+        assert!(!ok(&["claude-acc", "sessions", "--path", "x"]));
+        assert!(!ok(&[
+            "claude-acc",
+            "sessions",
+            "--all",
+            "--account",
+            "work"
+        ]));
+        assert!(!ok(&[
+            "claude-acc",
+            "sessions",
+            "--all",
+            "--json",
+            "--account",
+            "work"
+        ]));
+    }
+
+    #[test]
+    fn sessions_json_parses_into_the_machine_variant() {
+        let cli = Cli::try_parse_from([
+            "claude-acc",
+            "sessions",
+            "--json",
+            "--account",
+            "work",
+            "--path",
+            "proj",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Sessions {
+                all: false,
+                json: true,
+                account: Some(account),
+                path: Some(path),
+            }) => {
+                assert_eq!(account, "work");
+                assert_eq!(path, std::ffi::OsString::from("proj"));
+            }
+            _ => panic!("wrong variant"),
+        }
     }
 
     #[test]

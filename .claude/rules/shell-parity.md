@@ -47,7 +47,7 @@ The script implements nearly every command. Absent for the reasons above:
 | Command | Why it's Rust-only |
 | --- | --- |
 | `statusline` | renders from JSON on stdin |
-| `sessions` | needs the cross-account `projects/` walk |
+| `sessions` | needs the cross-account `projects/` walk; the `--json` machine form also needs the strict path, Unicode and reparse-point checks of `src/sessions/machine.rs`, which the script has no equivalent for |
 | `session copy` | same, plus the copy and sidecar machinery |
 | `resume-hook` | the script generates its own `claude` wrapper |
 | `install` | the script is sourced, never installed |

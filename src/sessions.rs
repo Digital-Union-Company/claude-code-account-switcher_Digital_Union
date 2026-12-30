@@ -11,6 +11,11 @@
 //! user id, no organization uuid — those live in `.claude.json`, which we
 //! never touch), so a transcript is portable between accounts as a plain
 //! file copy.
+//!
+//! The machine contract `sessions --json` does not use anything in this
+//! file: its strict, account-scoped listing lives in [`machine`].
+
+pub mod machine;
 
 use crate::config::AppConfig;
 use crate::identity;

@@ -57,14 +57,18 @@ _claude_acc_complete() {
             return
             ;;
         --path)
-            # `status --path` takes a directory; only offered for `status`.
-            [[ "$cmd" == status ]] && COMPREPLY=($(compgen -d -- "$cur"))
+            # `status --path` and `sessions --path` take a directory.
+            [[ "$cmd" == status || "$cmd" == sessions ]] && COMPREPLY=($(compgen -d -- "$cur"))
             return
             ;;
         --account)
-            # `account-action --account` takes a managed account name.
-            [[ "$cmd" == account-action ]] &&
+            # `account-action --account` takes a managed account name;
+            # `sessions --account` takes one, or `default`.
+            if [[ "$cmd" == account-action ]]; then
                 COMPREPLY=($(compgen -W "$('__CLAUDE_ACC_BIN__' completions accounts)" -- "$cur"))
+            elif [[ "$cmd" == sessions ]]; then
+                COMPREPLY=($(compgen -W "default $('__CLAUDE_ACC_BIN__' completions accounts)" -- "$cur"))
+            fi
             return
             ;;
         --action)
@@ -85,7 +89,7 @@ _claude_acc_complete() {
             import) COMPREPLY=($(compgen -W "--move" -- "$cur")) ;;
             account-action) COMPREPLY=($(compgen -W "--json --probe --action --account --result-file --seed" -- "$cur")) ;;
             statusline) COMPREPLY=($(compgen -W "--install" -- "$cur")) ;;
-            sessions) COMPREPLY=($(compgen -W "--all" -- "$cur")) ;;
+            sessions) COMPREPLY=($(compgen -W "--all --json --account --path" -- "$cur")) ;;
             list) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
             links) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
             status) COMPREPLY=($(compgen -W "--json --path" -- "$cur")) ;;
