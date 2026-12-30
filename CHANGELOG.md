@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.25.0](https://github.com/Digital-Union-Company/claude-code-account-switcher_Digital_Union/compare/v0.24.0...v0.25.0) (2026-12-30)
+
+
+### Features
+
+* add account-scoped sessions --json machine contract ([96ef0ea](https://github.com/Digital-Union-Company/claude-code-account-switcher_Digital_Union/commit/96ef0eae3d2f89f60e3e0af4bb77e5d076707466))
+
+
+### Documentation
+
+* record why recoverable account removal is blocked on session safety ([#13](https://github.com/Digital-Union-Company/claude-code-account-switcher_Digital_Union/issues/13)) ([fd8bd8c](https://github.com/Digital-Union-Company/claude-code-account-switcher_Digital_Union/commit/fd8bd8c2657fd86c77f94064521e3d977b79b273))
+
 ## [0.24.0](https://github.com/Digital-Union-Company/claude-code-account-switcher_Digital_Union/compare/v0.23.0...v0.24.0) (2026-11-28)
 
 
